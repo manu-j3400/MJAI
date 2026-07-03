@@ -51,6 +51,17 @@ class Daemon:
         if errors:
             self._log_errors(name, errors)
 
+        # Activate app enforcer for this mode (hide blocked apps, apply layout)
+        try:
+            from engine.server import _engine as _srv_engine
+            if _srv_engine and hasattr(_srv_engine, "_enforcer"):
+                _srv_engine._enforcer.set_mode(
+                    block_apps=mode.block_apps,
+                    window_layout=mode.window_layout,
+                )
+        except Exception as e:
+            log.debug("App enforcer update skipped: %s", e)
+
         # Broadcast to Windows companion if configured
         if self.config.windows_host and name != "BOOT":
             threading.Thread(
@@ -122,6 +133,16 @@ class Daemon:
         now = datetime.now()
         lines.append(f"Current time: {now.strftime('%A %B %d, %Y  %I:%M %p')}")
         lines.append(f"Active mode: {self.current_mode or 'none'}")
+
+        # Time in current mode
+        if STATE_PATH.exists():
+            try:
+                state = json.loads(STATE_PATH.read_text())
+                start = datetime.fromisoformat(state.get("mode_start", ""))
+                mins = int((datetime.now(timezone.utc) - start).total_seconds() / 60)
+                lines.append(f"Time in current mode: {mins} min")
+            except Exception:
+                pass
 
         # Frontmost app + window title
         try:
@@ -203,6 +224,60 @@ class Daemon:
         except Exception:
             pass
 
+        # Clipboard content (prefer fast cache file written by ClipboardWatcher)
+        try:
+            clip_cache = Path.home() / ".mjai" / ".clipboard_cache"
+            if clip_cache.exists():
+                clip = clip_cache.read_text().strip()
+            else:
+                r = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=2)
+                clip = r.stdout.strip()
+            if clip and len(clip) > 2:
+                lines.append(f"Clipboard: {clip[:400]}")
+        except Exception:
+            pass
+
+        # Selected text in active app
+        try:
+            r = subprocess.run(
+                ["osascript", "-e",
+                 'tell app "System Events" to (get value of attribute "AXSelectedText" of '
+                 '(first UI element of (first window of (first process whose frontmost is true)) '
+                 'whose value of attribute "AXSelectedText" is not ""))'],
+                capture_output=True, text=True, timeout=2)
+            sel = r.stdout.strip()
+            if sel and len(sel) > 2:
+                lines.append(f"Selected text: {sel[:300]}")
+        except Exception:
+            pass
+
+        # Upcoming calendar events (next 40 min)
+        try:
+            from engine.calendar_watcher import _fetch_events
+            events = _fetch_events()
+            if events:
+                from datetime import timezone as tz
+                now_utc = datetime.now(tz.utc)
+                ev_lines = []
+                for ev in events[:3]:
+                    mins = int((ev["start"] - now_utc).total_seconds() / 60)
+                    ev_lines.append(f"  · {ev['title']} in {mins}m")
+                lines.append("Upcoming meetings:\n" + "\n".join(ev_lines))
+        except Exception:
+            pass
+
+        # Current workspace / project name from git
+        try:
+            r = subprocess.run(
+                ["git", "-C", str(Path.home() / "workspace" / "MJAI"),
+                 "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, timeout=3)
+            if r.returncode == 0:
+                proj = r.stdout.strip().split("/")[-1]
+                lines.append(f"Current project: {proj}")
+        except Exception:
+            pass
+
         # Workflow memory summary (recent facts)
         try:
             mem_path = Path.home() / ".mjai" / ".memory_context"
@@ -213,48 +288,56 @@ class Daemon:
 
         return "\n".join(lines)
 
-    def claude_suggest(self, intent: str) -> tuple[Optional[str], str]:
-        """Ask Claude to suggest a mode via the claude CLI. Returns (mode_name|None, rationale)."""
+    def process_voice(self, transcript: str) -> dict:
+        """
+        Open-ended voice → action engine.
+        Returns {"actions": [...], "response": "short text for overlay"}.
+        """
         claude_bin = shutil.which("claude") or "/Users/manujawahar/.local/bin/claude"
         context = self._gather_context()
-        prompt = (
-            f"{self.config.claude_system_prompt}\n\n"
-            f"--- USER CONTEXT ---\n{context}\n\n"
-            f"Available modes:\n{self.config.mode_list_for_claude()}\n\n"
-            f"User said: {intent}"
-        )
+        modes_desc = self.config.mode_list_for_claude()
+
+        prompt = f"""{self.config.claude_system_prompt}
+
+--- USER CONTEXT ---
+{context}
+
+--- AVAILABLE MODES ---
+{modes_desc}
+
+--- USER SAID ---
+{transcript}"""
+
         try:
             env = dict(__import__("os").environ)
             env["CLAUDE_DISABLE_DESKTOP"] = "1"
             result = subprocess.run(
                 [claude_bin, "-p", prompt],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                cwd="/tmp",
-                env=env,
+                capture_output=True, text=True, timeout=30,
+                cwd="/tmp", env=env,
             )
             text = result.stdout.strip()
-            # Strip markdown code fences if present
             if text.startswith("```"):
-                text = "\n".join(
-                    line for line in text.splitlines()
-                    if not line.startswith("```")
-                ).strip()
+                text = "\n".join(l for l in text.splitlines() if not l.startswith("```")).strip()
             data = json.loads(text)
-            mode = data.get("mode")
-            rationale = data.get("rationale", "")
-            if mode and mode not in self.config.modes:
-                return None, f"Claude suggested unknown mode '{mode}': {rationale}"
-            return mode, rationale
+            # Normalise: allow {"action":...} shorthand → {"actions":[...]}
+            if "action" in data and "actions" not in data:
+                data["actions"] = [data]
+            data.setdefault("actions", [])
+            data.setdefault("response", "")
+            return data
         except json.JSONDecodeError as e:
-            log.warning("Claude response parse error: %s — raw: %s", e, result.stdout[:200])
-            return None, "Could not parse Claude response."
+            raw = result.stdout[:200] if 'result' in dir() else ""
+            log.warning("Claude parse error: %s — raw: %s", e, raw)
+            # If Claude returned plain text, treat it as a spoken answer
+            plain = result.stdout.strip() if 'result' in dir() else ""
+            return {"actions": [{"type": "answer", "text": plain or "Could not understand response."}],
+                    "response": plain[:60] or "?"}
         except subprocess.TimeoutExpired:
-            return None, "Claude timed out."
+            return {"actions": [], "response": "timed out"}
         except Exception as e:
             log.error("Claude error: %s", e)
-            return None, f"Claude error: {e}"
+            return {"actions": [], "response": f"error: {e}"}
 
     # ── State persistence ─────────────────────────────────────────────────────
 

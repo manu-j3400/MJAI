@@ -12,19 +12,55 @@ CHANNELS = 1
 
 log = logging.getLogger(__name__)
 
-# Load once at import time — "tiny" is fast, runs on CPU
-_model = whisper.load_model("tiny")
+# Load once at import time. "base.en" over "tiny": tiny mis-heard real
+# commands into word salad; base.en is still CPU-fast and English-tuned.
+_model = whisper.load_model("base.en")
 log.info("Whisper model loaded.")
 
 
-def record(stop_event: threading.Event) -> np.ndarray:
-    """Record from mic until stop_event is set. Returns int16 numpy array."""
+def record(
+    stop_event: threading.Event,
+    max_seconds: float = 30.0,
+    silence_after: float = 2.0,
+    no_speech_timeout: float = 6.0,
+) -> np.ndarray:
+    """Record from mic until stop_event is set, or speech ends naturally.
+
+    Auto-stop rules (for tap-to-talk):
+      - once speech is heard, stop after `silence_after` seconds of quiet
+      - if no speech at all within `no_speech_timeout`, give up
+      - hard cap at `max_seconds`
+    Hold-to-talk still works: releasing the hotkey sets stop_event.
+    """
     chunks = []
+    speech_rms = 300.0        # int16 RMS above this counts as speech
+    heard_speech = False
+    silent_for = 0.0
+    total = 0.0
+    chunk_dur = 512 / SAMPLE_RATE
     try:
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype="int16") as stream:
             while not stop_event.is_set():
                 data, _ = stream.read(512)
                 chunks.append(data.copy())
+                total += chunk_dur
+
+                rms = float(np.sqrt(np.mean(data.astype(np.float32) ** 2)))
+                if rms >= speech_rms:
+                    heard_speech = True
+                    silent_for = 0.0
+                else:
+                    silent_for += chunk_dur
+
+                if heard_speech and silent_for >= silence_after:
+                    log.info("Recording auto-stopped after %.1fs (speech ended)", total)
+                    break
+                if not heard_speech and total >= no_speech_timeout:
+                    log.info("Recording auto-stopped: no speech within %.0fs", no_speech_timeout)
+                    break
+                if total >= max_seconds:
+                    log.info("Recording auto-stopped at %.0fs cap", max_seconds)
+                    break
     except Exception as e:
         log.warning("Recording error: %s", e)
     return np.concatenate(chunks) if chunks else np.zeros(0, dtype="int16")
@@ -37,15 +73,28 @@ def transcribe(audio_arr: np.ndarray) -> Optional[str]:
 
     # Whisper expects float32 in [-1, 1] at 16kHz
     audio_float = audio_arr.flatten().astype(np.float32) / 32768.0
-    # Normalize to 50% full scale so quiet mics still transcribe cleanly
     max_amp = np.abs(audio_float).max()
-    if max_amp > 0.001:
-        audio_float = audio_float / max_amp * 0.5
+    # If peak is below 2% of full scale it's ambient noise, not speech — skip
+    if max_amp < 0.02:
+        log.info("Transcription skipped: audio too quiet (noise floor only)")
+        return None
+    # Normalize so quiet mics still reach Whisper clearly
+    audio_float = audio_float / max_amp * 0.5
     try:
-        result = _model.transcribe(audio_float, language="en", fp16=False)
+        result = _model.transcribe(
+            audio_float,
+            language="en",
+            fp16=False,
+            no_speech_threshold=0.7,   # discard segments Whisper thinks are silence
+            logprob_threshold=-0.8,    # drop low-confidence hallucinations
+        )
         text = result["text"].strip()
+        # Whisper returns empty or "[Music]" type tokens for silence — drop them
+        if not text or text.startswith("[") or text.startswith("("):
+            log.info("Transcription skipped: non-speech output %r", text)
+            return None
         log.info("Transcribed: %r", text)
-        return text or None
+        return text
     except Exception as e:
         log.warning("Transcription error: %s", e)
         return None

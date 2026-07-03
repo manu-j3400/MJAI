@@ -58,8 +58,24 @@ async def run_action(step: dict, ctx: dict) -> dict:
         elif action_type == "wait":
             await asyncio.sleep(float(step.get("seconds", 1)))
             return {}
+        elif action_type == "open_url":
+            return await _open_url(step, ctx)
+        elif action_type == "send_imessage":
+            return await _send_imessage(step, ctx)
         elif action_type == "windows":
             return await _windows(step, ctx)
+        elif action_type == "transform_clipboard":
+            return await _transform_clipboard(step, ctx)
+        elif action_type == "read_clipboard":
+            return await _read_clipboard(step, ctx)
+        elif action_type == "layout_windows":
+            return await _layout_windows(step, ctx)
+        elif action_type == "scrape_ideas":
+            return await _scrape_ideas(step, ctx)
+        elif action_type == "fetch_web":
+            return await _fetch_web(step, ctx)
+        elif action_type == "read_imessages":
+            return await _read_imessages(step, ctx)
         else:
             log.warning("Unknown action type: %s", action_type)
             return {"error": f"unknown action: {action_type}"}
@@ -71,23 +87,32 @@ async def run_action(step: dict, ctx: dict) -> dict:
 async def _notify(step: dict, ctx: dict) -> dict:
     msg = _render(step.get("message", ""), ctx)
     title = _render(step.get("title", "UnamOS"), ctx)
-    proc = await asyncio.create_subprocess_exec(
-        "osascript", "-e",
-        f'display notification "{msg}" with title "{title}"',
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-    )
-    await proc.wait()
+    # osascript `display notification` is silently dropped by macOS for this
+    # app (never registered in Notification Center). Deliver through the
+    # menubar's main-thread poll instead: overlay pill + app notification.
+    text = f"{title}  —  {msg}" if title and title != "UnamOS" else msg
+    try:
+        with open(MJAI_DIR / ".pending_overlay", "a") as f:
+            f.write(text[:300].replace("\n", " ") + "\n")
+    except Exception as e:
+        log.warning("notify delivery failed: %s", e)
     log.info("notify: %s", msg)
     return {"notified": msg}
 
 
 async def _shell(step: dict, ctx: dict) -> dict:
+    import shutil
     script = step.get("script") or step.get("command", "")
     args = [_render(str(a), ctx) for a in step.get("args", [])]
 
     if script:
-        script_path = ACTIONS_DIR / script
-        cmd = [str(script_path)] + args
+        # Prefer custom script in ACTIONS_DIR; fall back to system PATH
+        custom = ACTIONS_DIR / script
+        if custom.exists():
+            cmd = [str(custom)] + args
+        else:
+            resolved = shutil.which(script) or script
+            cmd = [resolved] + args
     else:
         cmd = args
 
@@ -238,8 +263,20 @@ async def _memory_append(step: dict, ctx: dict) -> dict:
 
 
 async def _speak(step: dict, ctx: dict) -> dict:
-    """macOS text-to-speech via say command."""
+    """macOS text-to-speech via say command.
+
+    Muted globally when ~/.mjai/.tts_off exists — text goes to the overlay
+    pill instead of the speakers. Delete that file to re-enable voice.
+    """
     text = _render(step.get("text", step.get("message", "")), ctx)
+    if (MJAI_DIR / ".tts_off").exists():
+        try:
+            with open(MJAI_DIR / ".pending_overlay", "a") as f:
+                f.write(text[:200].replace("\n", " ") + "\n")
+        except Exception:
+            pass
+        log.info("speak (muted → overlay): %s", text[:60])
+        return {"spoken": text, "muted": True}
     voice = step.get("voice", "Samantha")
     rate = step.get("rate", 175)
     proc = await asyncio.create_subprocess_exec(
@@ -249,6 +286,167 @@ async def _speak(step: dict, ctx: dict) -> dict:
     await proc.wait()
     log.info("speak: %s", text[:60])
     return {"spoken": text}
+
+
+async def _open_url(step: dict, ctx: dict) -> dict:
+    url = _render(step.get("url", ""), ctx)
+    proc = await asyncio.create_subprocess_exec(
+        "open", url,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+    )
+    await proc.wait()
+    log.info("open_url: %s", url)
+    return {"opened_url": url}
+
+
+async def _send_imessage(step: dict, ctx: dict) -> dict:
+    to  = _render(step.get("to", ""), ctx)
+    msg = _render(step.get("message", ""), ctx)
+    escaped = msg.replace('"', '\\"')
+    script = f'''
+    tell application "Messages"
+        set theService to 1st service whose service type = iMessage
+        set theBuddy to buddy "{to}" of theService
+        send "{escaped}" to theBuddy
+    end tell
+    '''
+    proc = await asyncio.create_subprocess_exec(
+        "osascript", "-e", script,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+    )
+    await proc.wait()
+    log.info("send_imessage: to=%s", to)
+    return {"imessage_sent": to}
+
+
+async def _transform_clipboard(step: dict, ctx: dict) -> dict:
+    """Transform clipboard content with Claude. instruction can use {{variables}}."""
+    instruction = _render(step.get("instruction", "Improve this text"), ctx)
+    output_key  = step.get("output_key", step.get("id", "transformed"))
+    loop = asyncio.get_event_loop()
+    from engine.clipboard_ai import transform_clipboard
+    result = await loop.run_in_executor(None, transform_clipboard, instruction)
+    log.info("transform_clipboard → %d chars", len(result))
+    return {output_key: result, "clipboard_transformed": True}
+
+
+async def _read_clipboard(step: dict, ctx: dict) -> dict:
+    """Read current clipboard into context."""
+    output_key = step.get("output_key", step.get("id", "clipboard"))
+    from engine.clipboard_ai import get_clipboard
+    text = get_clipboard()
+    log.info("read_clipboard: %d chars", len(text))
+    return {output_key: text}
+
+
+async def _layout_windows(step: dict, ctx: dict) -> dict:
+    """Apply a window layout: list of {app, x, y, w, h} entries."""
+    layout = step.get("layout", [])
+    loop = asyncio.get_event_loop()
+    from engine.app_enforcer import _layout_window
+    for entry in layout:
+        app = _render(entry.get("app", ""), ctx)
+        x   = int(entry.get("x", 0))
+        y   = int(entry.get("y", 25))
+        w   = int(entry.get("w", 900))
+        h   = int(entry.get("h", 600))
+        if app:
+            await loop.run_in_executor(None, _layout_window, app, x, y, w, h)
+    log.info("layout_windows: applied %d rules", len(layout))
+    return {"layout_applied": len(layout)}
+
+
+async def _read_imessages(step: dict, ctx: dict) -> dict:
+    """
+    Read recent iMessages from Messages.app via AppleScript.
+    Returns unread messages from the last N hours, grouped by sender.
+    """
+    hours = int(step.get("hours", 8))
+    limit = int(step.get("limit", 30))
+    output_key = step.get("output_key", step.get("id", "messages"))
+
+    script = f"""
+    set resultText to ""
+    tell application "Messages"
+        set allChats to every chat
+        set msgCount to 0
+        repeat with aChat in allChats
+            try
+                set msgs to (messages of aChat whose date received > (current date) - {hours * 3600})
+                repeat with aMsg in msgs
+                    if msgCount < {limit} then
+                        set senderName to ""
+                        try
+                            set senderName to handle of sender of aMsg
+                        end try
+                        set msgText to text of aMsg
+                        set resultText to resultText & senderName & ": " & msgText & "\n"
+                        set msgCount to msgCount + 1
+                    end if
+                end repeat
+            end try
+        end repeat
+    end tell
+    return resultText
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "osascript", "-e", script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+        text = stdout.decode().strip()
+        if not text and stderr:
+            text = f"[iMessage read error: {stderr.decode().strip()[:100]}]"
+        log.info("read_imessages: %d chars", len(text))
+        return {output_key: text or "(no messages)"}
+    except asyncio.TimeoutError:
+        log.warning("read_imessages timed out")
+        return {output_key: "(timed out reading messages)"}
+    except Exception as e:
+        log.warning("read_imessages error: %s", e)
+        return {output_key: f"(error: {e})"}
+
+
+async def _scrape_ideas(step: dict, ctx: dict) -> dict:
+    """Scrape HN, GitHub, Reddit, Product Hunt and return formatted text."""
+    focus = _render(step.get("focus", "developer tools and macOS automation"), ctx)
+    output_key = step.get("output_key", step.get("id", "scraped_ideas"))
+    loop = asyncio.get_event_loop()
+    from engine.idea_scraper import scrape_all
+    result = await loop.run_in_executor(None, scrape_all, focus)
+    log.info("scrape_ideas: %d chars from web", len(result))
+    return {output_key: result}
+
+
+async def _fetch_web(step: dict, ctx: dict) -> dict:
+    """Fetch a URL and return plain text (strips HTML tags)."""
+    url = _render(step.get("url", ""), ctx)
+    output_key = step.get("output_key", step.get("id", "web_content"))
+    if not url:
+        return {output_key: ""}
+    loop = asyncio.get_event_loop()
+    import urllib.request
+    headers = {"User-Agent": "Mozilla/5.0 UnamOS/2.0"}
+
+    def _do_fetch():
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                body = r.read().decode("utf-8", errors="replace")
+            # Strip HTML tags
+            import re
+            text = re.sub(r'<[^>]+>', ' ', body)
+            text = re.sub(r'\s+', ' ', text).strip()
+            return text[:4000]
+        except Exception as e:
+            log.debug("fetch_web %s: %s", url, e)
+            return f"Failed to fetch {url}: {e}"
+
+    result = await loop.run_in_executor(None, _do_fetch)
+    log.info("fetch_web: %s → %d chars", url, len(result))
+    return {output_key: result}
 
 
 async def _windows(step: dict, ctx: dict) -> dict:

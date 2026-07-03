@@ -21,6 +21,8 @@ class Mode:
     name: str
     description: str
     actions: list[Action]
+    block_apps: list[str] = field(default_factory=list)   # apps to hide/quit in this mode
+    window_layout: list[dict] = field(default_factory=list)  # [{app, x, y, w, h}]
 
 
 @dataclass
@@ -90,7 +92,13 @@ def load() -> Config:
             Action(script=a["script"], args=[str(x) for x in a.get("args", [])])
             for a in mode_data.get("actions", [])
         ]
-        modes[name] = Mode(name=name, description=mode_data["description"], actions=actions)
+        modes[name] = Mode(
+            name=name,
+            description=mode_data["description"],
+            actions=actions,
+            block_apps=mode_data.get("block_apps", []),
+            window_layout=mode_data.get("window_layout", []),
+        )
 
     triggers_raw = raw.get("triggers", {})
     auto_raw = triggers_raw.get("auto", {})

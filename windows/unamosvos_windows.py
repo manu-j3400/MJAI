@@ -15,7 +15,9 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
+
 from pathlib import Path
 
 try:
@@ -26,6 +28,7 @@ except ImportError:
 
 PORT = 56789
 VERSION = "2.0.0"
+HOTKEY = "ctrl+shift+space"  # Windows hotkey to trigger UnamOS voice
 log = logging.getLogger("unamosvos")
 logging.basicConfig(
     level=logging.INFO,
@@ -41,6 +44,9 @@ logging.basicConfig(
 _current_mode: str = ""
 _mac_connected: bool = False
 _mac_ws = None  # active websocket to Mac
+_loop = None    # asyncio event loop running the server (set in main())
+
+TTS_MUTE_FILE = Path.home() / ".mjai" / "tts_off"  # mirror of Mac's ~/.mjai/.tts_off
 
 
 # ── Windows actions ────────────────────────────────────────────────────────────
@@ -53,9 +59,15 @@ def _ps(command: str, capture=True):
     )
 
 
+def _ps_quote(s: str) -> str:
+    """Escape text for safe embedding inside a PowerShell double-quoted string."""
+    return s.replace("`", "``").replace('"', '`"').replace("$", "`$")
+
+
 def action_notify(message: str, title: str = "UnamOS"):
     """Windows toast notification via PowerShell."""
-    escaped = message.replace('"', '\\"')
+    escaped = _ps_quote(message)
+    title = _ps_quote(title)
     script = (
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;"
         "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;"
@@ -92,24 +104,30 @@ def action_close_app(app: str):
 def action_set_volume(level: int):
     try:
         vol = max(0, min(100, int(level)))
-        script = (
-            "$obj = New-Object -ComObject WScript.Shell;"
-            f"$wsh = New-Object -ComObject WScript.Shell;"
-            "Add-Type -TypeDefinition @'\nusing System.Runtime.InteropServices;\n"
-            "[Guid(\"5CDF2C82-841E-4546-9722-0CF74078229A\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n"
-            "interface IAudioEndpointVolume { void v1(); void v2(); void v3(); void v4();\n"
-            "  [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, System.Guid pguidEventContext);\n"
-            "} '@;"
-        )
-        # Simpler fallback: nircmd if available, else PowerShell audio API
+    except (TypeError, ValueError):
+        log.warning("set_volume: bad level %r", level)
+        return
+    # Prefer nircmd if installed
+    try:
         result = subprocess.run(
             ["nircmd", "setsysvolume", str(int(vol * 655.35))],
             capture_output=True, timeout=5,
         )
-        if result.returncode != 0:
-            # PowerShell fallback using audio COM
-            _ps(f"[System.Media.SystemSounds]::Beep; (New-Object -ComObject Shell.Application).Windows() | Out-Null")
-        log.info("set_volume: %d%%", vol)
+        if result.returncode == 0:
+            log.info("set_volume: %d%% (nircmd)", vol)
+            return
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning("set_volume (nircmd) failed: %s", e)
+    # PowerShell fallback: volume media keys (each press = 2%). Drop to 0, raise to target.
+    try:
+        ups = round(vol / 2)
+        script = "$w = New-Object -ComObject WScript.Shell; 1..50 | ForEach-Object { $w.SendKeys([char]174) };"
+        if ups > 0:
+            script += f" 1..{ups} | ForEach-Object {{ $w.SendKeys([char]175) }};"
+        _ps(script)
+        log.info("set_volume: %d%% (sendkeys)", vol)
     except Exception as e:
         log.warning("set_volume failed: %s", e)
 
@@ -117,9 +135,7 @@ def action_set_volume(level: int):
 def action_focus_assist(state: str):
     """Toggle Focus Assist (Quiet Hours) via registry."""
     try:
-        on = state.lower() in ("on", "true", "1", "yes")
-        # 0=off, 1=priority only, 2=alarms only
-        value = "2" if on else "0"
+        on = str(state).lower() in ("on", "true", "1", "yes")
         _ps(
             f"Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings' "
             f"-Name 'NOC_GLOBAL_SETTING_TOASTS_ENABLED' -Value {0 if on else 1} -Type DWord -Force"
@@ -130,8 +146,15 @@ def action_focus_assist(state: str):
 
 
 def action_speak(text: str, rate: int = 0):
-    """Text-to-speech via PowerShell SAPI."""
-    escaped = text.replace('"', '\\"').replace("'", "\\'")
+    """Text-to-speech via PowerShell SAPI.
+
+    Respects the mute file %USERPROFILE%\\.mjai\\tts_off — when it exists,
+    nothing is spoken (mirror of the Mac's ~/.mjai/.tts_off convention).
+    """
+    if TTS_MUTE_FILE.exists():
+        log.info("speak muted (%s present): %s", TTS_MUTE_FILE, text[:50])
+        return
+    escaped = _ps_quote(text)
     try:
         _ps(
             f"Add-Type -AssemblyName System.Speech;"
@@ -239,6 +262,17 @@ async def handle_mac(websocket):
                 if mtype == "ping":
                     await websocket.send(json.dumps({"type": "pong", "ts": time.time()}))
 
+                elif mtype == "hello":
+                    log.info("Mac identified: platform=%s v%s",
+                             msg.get("platform"), msg.get("version"))
+
+                elif mtype == "voice_processing":
+                    # Mac transcribed our audio and is acting on it
+                    action_notify(f"Heard: {msg.get('transcript', '')}", "UnamOS")
+
+                elif mtype == "voice_error":
+                    action_notify(f"Voice: {msg.get('error', 'error')}", "UnamOS")
+
                 elif mtype == "mode":
                     mode = msg.get("mode", "")
                     log.info("Mode sync from Mac: %s", mode)
@@ -273,9 +307,91 @@ async def handle_mac(websocket):
         _mac_ws = None
 
 
+# ── Windows voice input ────────────────────────────────────────────────────────
+
+def _record_and_send():
+    """Record audio on hotkey press, send to Mac for transcription + processing."""
+    if _mac_ws is None or _loop is None:
+        action_notify("UnamOS not connected to Mac", "UnamOS")
+        return
+
+    try:
+        import sounddevice as sd
+        import io, wave
+    except ImportError:
+        action_notify("pip install sounddevice to enable voice input", "UnamOS")
+        return
+
+    action_notify("Listening...", "UnamOS")
+    log.info("Recording voice input...")
+
+    try:
+        fs = 16000
+        duration = 8  # max seconds
+        audio = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype='int16')
+
+        # Wait for key release (ctrl+shift+space) or timeout
+        try:
+            import keyboard
+            keyboard.wait("ctrl+shift+space", suppress=False, trigger_on_release=True)
+        except Exception:
+            import time; time.sleep(duration)
+
+        sd.stop()
+        frames = audio
+
+        # Encode to WAV bytes
+        buf = io.BytesIO()
+        with wave.open(buf, 'wb') as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(fs)
+            wf.writeframes(frames.tobytes())
+        wav_bytes = buf.getvalue()
+
+        # Send to Mac bridge
+        import base64
+        payload = {
+            "type": "voice_audio",
+            "audio_b64": base64.b64encode(wav_bytes).decode(),
+            "format": "wav",
+            "source": "windows",
+        }
+        # We are in the keyboard listener thread — submit to the server's loop.
+        ws, loop = _mac_ws, _loop
+        if ws is None or loop is None:
+            action_notify("UnamOS not connected to Mac", "UnamOS")
+            return
+        asyncio.run_coroutine_threadsafe(ws.send(json.dumps(payload)), loop)
+        action_notify("Processing...", "UnamOS")
+        log.info("Audio sent to Mac (%d bytes)", len(wav_bytes))
+
+    except Exception as e:
+        log.error("Voice recording failed: %s", e)
+        action_notify(f"Voice error: {e}", "UnamOS")
+
+
+def _start_hotkey_listener():
+    """Start Windows hotkey listener in background thread."""
+    try:
+        import keyboard
+        log.info("Windows hotkey listener: %s", HOTKEY)
+        keyboard.add_hotkey(HOTKEY, _record_and_send, suppress=True)
+        keyboard.wait()
+    except ImportError:
+        log.warning("pip install keyboard to enable Windows hotkey. Voice input disabled.")
+    except Exception as e:
+        log.error("Hotkey listener error: %s", e)
+
+
 async def main():
+    global _loop
+    _loop = asyncio.get_running_loop()
     log.info("UnamOS Windows companion v%s starting on ws://0.0.0.0:%d", VERSION, PORT)
     action_notify("UnamOS Windows companion online", "UnamOS")
+
+    # Start hotkey listener in background thread (optional, needs keyboard + sounddevice)
+    threading.Thread(target=_start_hotkey_listener, daemon=True).start()
 
     async with websockets.serve(handle_mac, "0.0.0.0", PORT):
         await asyncio.Future()

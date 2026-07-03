@@ -16,11 +16,11 @@ import logging
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from engine.workflow import WorkflowEngine
 
@@ -30,8 +30,20 @@ DASHBOARD_DIR = Path(__file__).parent.parent / "dashboard"
 
 app = FastAPI(title="UnamOS Engine", version="2.0.0", docs_url=None)
 
+# Serve dashboard at /
+@app.get("/")
+async def dashboard_root():
+    return FileResponse(DASHBOARD_DIR / "index.html")
+
 _engine: Optional[WorkflowEngine] = None
 _config = None   # set from menubar after config loads
+
+# Calendar event callbacks — menubar.py sets these to wire UI reactions
+_calendar_hooks: dict[str, Any] = {
+    "on_soon":  None,   # fn(event_dict)
+    "on_start": None,   # fn(event_dict)
+    "on_end":   None,   # fn(event_dict)
+}
 
 
 def set_engine(engine: WorkflowEngine):
@@ -42,6 +54,31 @@ def set_engine(engine: WorkflowEngine):
 def set_config(config):
     global _config
     _config = config
+
+
+def set_calendar_hooks(on_soon=None, on_start=None, on_end=None):
+    """Called by menubar.py to wire overlay/mode-switch reactions."""
+    _calendar_hooks["on_soon"]  = on_soon
+    _calendar_hooks["on_start"] = on_start
+    _calendar_hooks["on_end"]   = on_end
+
+
+def _on_meeting_soon(event: dict):
+    log.info("Meeting soon callback: %s", event["title"])
+    if _calendar_hooks["on_soon"]:
+        _calendar_hooks["on_soon"](event)
+
+
+def _on_meeting_start(event: dict):
+    log.info("Meeting start callback: %s", event["title"])
+    if _calendar_hooks["on_start"]:
+        _calendar_hooks["on_start"](event)
+
+
+def _on_meeting_end(event: dict):
+    log.info("Meeting end callback: %s", event["title"])
+    if _calendar_hooks["on_end"]:
+        _calendar_hooks["on_end"](event)
 
 
 @app.on_event("startup")
@@ -78,6 +115,122 @@ async def _startup():
         set_loop(asyncio.get_event_loop())
         asyncio.create_task(bridge.start())
         log.info("Windows bridge starting → %s", _config.windows_host)
+
+    # 5. App enforcer — hide distracting apps in focus modes
+    from engine.app_enforcer import AppEnforcer
+    _engine._enforcer = AppEnforcer()
+    asyncio.create_task(_engine._enforcer.run())
+    log.info("App enforcer started.")
+
+    # 5b. Clipboard watcher — keep clipboard context fresh + ConceptLinker
+    import re as _re
+    import shutil as _shutil
+    import subprocess as _subprocess
+    import threading as _threading
+
+    from engine.clipboard_ai import ClipboardWatcher
+
+    _concept_cooldown: dict = {}   # term → last_fire_time
+
+    def _is_technical_term(text: str) -> bool:
+        """Returns True if clipboard looks like a single technical term worth defining."""
+        t = text.strip()
+        if len(t) < 3 or len(t) > 60:
+            return False
+        if '\n' in t or len(t.split()) > 5:
+            return False
+        # Looks like a code identifier, acronym, or technical phrase
+        return bool(_re.match(r'^[A-Za-z][A-Za-z0-9_\-\.]+$', t) or
+                    _re.match(r'^[A-Z]{2,}$', t) or          # acronym
+                    t.replace(' ', '').isalpha())              # short phrase
+
+    def _concept_linker(term: str):
+        """Background thread: define a technical term and notify."""
+        import time, os
+        last = _concept_cooldown.get(term.lower(), 0)
+        if time.time() - last < 300:   # 5-min cooldown per term
+            return
+        _concept_cooldown[term.lower()] = time.time()
+
+        claude_bin = _shutil.which("claude") or str(Path.home() / ".local/bin/claude")
+        # Read existing memory context to link concepts
+        mem_path = Path.home() / ".mjai" / ".memory_context"
+        memory_hint = mem_path.read_text().strip()[:200] if mem_path.exists() else ""
+
+        prompt = f"""Define this technical term in 1-2 sentences for an experienced developer.
+Term: {term}
+Developer context (what they know): {memory_hint or "Python, macOS, AI/ML, FastAPI"}
+If it's a common word or not technical, reply with just: SKIP
+Format: "[Term] is [plain definition]. [Optional: link to a concept they likely know.]"
+Max 30 words."""
+
+        try:
+            env = dict(os.environ)
+            env["CLAUDE_DISABLE_DESKTOP"] = "1"
+            r = _subprocess.run(
+                [claude_bin, "-p", prompt],
+                capture_output=True, text=True, timeout=20,
+                cwd="/tmp", env=env,
+            )
+            definition = r.stdout.strip()
+            if definition and "SKIP" not in definition:
+                try:
+                    Path.home().joinpath(".mjai", ".pending_overlay").write_text(
+                        f"gray|{term}  ·  {definition[:120]}"
+                    )
+                except Exception:
+                    pass
+                log.info("ConceptLinker: %s → %s", term, definition[:60])
+        except Exception as e:
+            log.debug("ConceptLinker error: %s", e)
+
+    def _on_clip_change(text: str):
+        # Write to fast-path file for context gathering
+        try:
+            _clip_path = Path.home() / ".mjai" / ".clipboard_cache"
+            _clip_path.write_text(text[:500])
+        except Exception:
+            pass
+        # ConceptLinker: define technical terms silently
+        try:
+            if _is_technical_term(text):
+                _threading.Thread(
+                    target=_concept_linker, args=(text.strip(),), daemon=True
+                ).start()
+        except Exception:
+            pass
+
+    _engine._clipboard_watcher = ClipboardWatcher(on_change=_on_clip_change)
+    asyncio.create_task(_engine._clipboard_watcher.run())
+    log.info("Clipboard watcher + ConceptLinker started.")
+
+    # 6. Calendar watcher — auto-prep for meetings
+    from engine.calendar_watcher import CalendarWatcher
+    _engine._calendar = CalendarWatcher(
+        on_meeting_soon=_on_meeting_soon,
+        on_meeting_start=_on_meeting_start,
+        on_meeting_end=_on_meeting_end,
+    )
+    asyncio.create_task(_engine._calendar.run())
+    log.info("Calendar watcher started.")
+
+    # 7. Posture monitor — break reminder after 90min focus
+    from engine.posture import PostureMonitor
+    _engine._posture = PostureMonitor()
+    asyncio.create_task(_engine._posture.run())
+    log.info("Posture monitor started.")
+
+    # 8. ThinkPause — pre-fetch Claude answer when user pauses coding
+    from engine.think_pause import ThinkPauseWatcher
+    _engine._think_pause = ThinkPauseWatcher()
+    asyncio.create_task(_engine._think_pause.run())
+    log.info("ThinkPause watcher started.")
+
+    # 9. WiFi mode watcher — home SSID → FLOW, away → DEEP
+    from engine.wifi_mode import WiFiModeWatcher
+    _engine._wifi_watcher = WiFiModeWatcher(unknown_ssid_mode="DEEP")
+    asyncio.create_task(_engine._wifi_watcher.run())
+    log.info("WiFi mode watcher started.")
 
     log.info("UnamOS engine fully booted.")
 

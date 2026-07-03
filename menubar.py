@@ -8,25 +8,52 @@ import sys
 import threading
 import time
 
-# Single-instance lock — exit immediately if another instance is already running
-_LOCK_PATH = os.path.expanduser("~/.mjai/.lock")
-_lock_file = open(_LOCK_PATH, "w")
+# Single-instance guard: flock (atomic, no race) + PID file (human-readable).
+# The fd is kept open at module scope — closing it would release the flock.
+_MJAI_DIR = os.path.expanduser("~/.mjai")
+os.makedirs(_MJAI_DIR, exist_ok=True)
+_LOCK_PATH = os.path.join(_MJAI_DIR, ".lock")
+_lock_fd = open(_LOCK_PATH, "w")
 try:
-    fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    _lock_fd.write(str(os.getpid()))
+    _lock_fd.flush()
 except OSError:
-    sys.exit(0)  # Another instance holds the lock — quit silently
+    # Another instance holds the exclusive flock — we are the duplicate.
+    _lock_fd.close()
+    sys.exit(0)
+
+import atexit as _atexit
+@_atexit.register
+def _cleanup_lock():
+    try:
+        _lock_fd.close()
+        os.unlink(_LOCK_PATH)
+    except OSError:
+        pass
+
+import signal
 
 import rumps
 from pathlib import Path
 log = logging.getLogger(__name__)
 from AppKit import NSColor
 
+# Clean SIGTERM handler: exit 0 so launchd (SuccessfulExit:false) does NOT respawn.
+# Without this, kill/launchctl-stop exits non-zero and triggers an unwanted restart.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
 from daemon import Daemon
 from hotkey import start_listener
 from overlay import Overlay
 from voice import record, transcribe
 from engine.workflow import WorkflowEngine
-from engine.server import app as _server_app, set_engine as _set_server_engine, set_config as _set_server_config
+from engine.server import (
+    app as _server_app,
+    set_engine as _set_server_engine,
+    set_config as _set_server_config,
+    set_calendar_hooks as _set_calendar_hooks,
+)
 
 # States
 IDLE = "idle"
@@ -36,12 +63,20 @@ THINKING = "thinking"
 
 class MJAIApp(rumps.App):
     def __init__(self):
+        # Hide from Dock — works in both dev (python menubar.py) and the
+        # final .app bundle (which also gets LSUIElement=True in its plist).
+        # Must be called before the NSApplication run loop starts.
+        from AppKit import NSApplication
+        NSApplication.sharedApplication().setActivationPolicy_(2)  # Accessory
+
         self.daemon = Daemon()
         self._trigger_queue: queue.Queue = queue.Queue()
         self._result_queue: queue.Queue = queue.Queue()
         self._state = IDLE
         self._rec_stop = threading.Event()
         self._overlay_hide_at: float | None = None
+        self._listen_started: float = 0.0
+        self._title_restore_at: float | None = None
 
         # Async engine — runs in a background thread with its own event loop
         self._async_loop = asyncio.new_event_loop()
@@ -69,6 +104,16 @@ class MJAIApp(rumps.App):
         # Workflow quick-launch submenu
         self._workflows_menu = rumps.MenuItem("Workflows")
 
+        self._test_overlay_item = rumps.MenuItem(
+            "Test Overlay", callback=self._test_overlay
+        )
+        self._dashboard_item = rumps.MenuItem(
+            "Dashboard", callback=self._toggle_dashboard
+        )
+        self._reload_config_item = rumps.MenuItem(
+            "Reload Config", callback=self._reload_config
+        )
+
         super().__init__(
             name="UnamOS",
             title=self._mode_title(),
@@ -81,16 +126,23 @@ class MJAIApp(rumps.App):
                 None,
                 self._last_run_item,
                 None,
+                self._test_overlay_item,
+                self._dashboard_item,
+                self._reload_config_item,
+                None,
                 "About",
                 None,
                 "Quit",
             ],
         )
 
+        self._dashboard = None
+
         self.overlay = Overlay()
         self.daemon.start_watcher()
 
-        start_listener(
+        # Keep reference so GC doesn't collect the HotkeyListener and drop its monitors
+        self._hotkey = start_listener(
             self.daemon.config.hotkey,
             on_start=lambda: self._trigger_queue.put("start"),
             on_stop=lambda: self._trigger_queue.put("stop"),
@@ -100,13 +152,111 @@ class MJAIApp(rumps.App):
         self._poll_timer.start()
         self._menu_refresh_timer = rumps.Timer(self._refresh_menu, 10)
         self._menu_refresh_timer.start()
+        self._nudge_timer = rumps.Timer(self._check_nudge, 60)
+        self._nudge_timer.start()
+
+        # Pre-build overlay after run loop starts so NSScreen is ready.
+        # This anchors the panel to all Spaces before the first hotkey press.
+        self._overlay_prebuild_timer = rumps.Timer(self._prebuild_overlay, 1.0)
+        self._overlay_prebuild_timer.start()
 
         # Request mic permission explicitly so macOS shows the dialog
         threading.Timer(1.0, self._request_mic_permission).start()
         # Auto-trigger BOOT on startup
         threading.Timer(3.0, self._auto_boot).start()
+        # Warn if Accessibility wasn't granted (hotkey won't work globally)
+        threading.Timer(6.0, self._check_accessibility).start()
+
+        # Wire calendar hooks — engine registers these once its loop is up
+        _set_calendar_hooks(
+            on_soon=self._on_meeting_soon,
+            on_start=self._on_meeting_start,
+            on_end=self._on_meeting_end,
+        )
+
+        # Wire app enforcer notification so blocked-app dismissals show in overlay
+        threading.Timer(5.0, self._wire_enforcer_callback).start()
+
+        # Previous mode before meeting — restored after meeting ends
+        self._pre_meeting_mode: str | None = None
+
+    # ── Startup ───────────────────────────────────────────────────────────────
+
+    def _prebuild_overlay(self, _):
+        """Build the overlay 1s after launch while the run loop is live.
+        Flashes 'UnamOS ready' for 3s — confirms the overlay is rendering on the right screen."""
+        self._overlay_prebuild_timer.stop()
+        if self.overlay._panel is None:
+            self.overlay._build()
+        self.overlay.show("UnamOS ready")
+        self._overlay_hide_at = time.time() + 3.0  # poll loop hides it after 3s
+
+    # ── Notifications ─────────────────────────────────────────────────────────
+
+    def _flash_title(self, text: str, seconds: float = 8.0):
+        """Show a message in the menubar title, then restore the mode title.
+        The status item is the ONE surface proven to render on this machine —
+        the window server refuses to composite our NSPanel pill (bounds exist,
+        alpha 1.0, never drawn), so the pill is best-effort only."""
+        self.title = text[:70]
+        self._title_restore_at = time.time() + seconds
+
+    def _banner(self, message: str, title: str = "UnamOS"):
+        """Deliver an informational message. MAIN THREAD ONLY (touches AppKit).
+
+        Primary: menubar title flash (guaranteed visible). Secondary: overlay
+        pill (currently not composited by the window server — kept in case a
+        future macOS/app state fixes it). Backup: a real app notification for
+        Notification Center history. osascript's `display notification` is
+        NOT used: macOS silently drops it for this app.
+        """
+        self._flash_title(f"💬 {message}")
+        self.overlay.show(message[:160])
+        self._overlay_hide_at = time.time() + 8
+        try:
+            rumps.notification(title, "", message[:220])
+        except Exception as e:
+            log.debug("rumps notification failed: %s", e)
 
     # ── Permissions ───────────────────────────────────────────────────────────
+
+    def _check_accessibility(self):
+        # Runs on a threading.Timer thread — must NOT touch AppKit (overlay)
+        # directly. NSWindow ordering off the main thread is a SIGTRAP crash.
+        # Route the message through .pending_overlay, drained by _poll (main thread).
+        try:
+            from ApplicationServices import AXIsProcessTrusted
+            if not AXIsProcessTrusted():
+                log.warning("Accessibility NOT granted — global hotkey is disabled")
+                # Timer thread — no AppKit here; main-thread poll delivers it
+                try:
+                    with open(os.path.expanduser("~/.mjai/.pending_overlay"), "w") as f:
+                        f.write("Hotkey disabled — grant Accessibility in System Settings")
+                except Exception:
+                    pass
+            else:
+                log.info("Accessibility trusted — hotkey is active")
+        except Exception as e:
+            log.debug("Accessibility check skipped: %s", e)
+
+        # Input Monitoring (kTCCServiceListenEvent) is SEPARATE from
+        # Accessibility on modern macOS and is what actually gates keyboard
+        # event delivery to our tap. Without it the listener starts fine but
+        # receives zero events.
+        try:
+            from Quartz import CGPreflightListenEventAccess, CGRequestListenEventAccess
+            if CGPreflightListenEventAccess():
+                log.info("Input Monitoring granted — keyboard events will be delivered")
+            else:
+                log.warning("Input Monitoring NOT granted — hotkey receives no events")
+                CGRequestListenEventAccess()   # registers app in the settings list / prompts
+                try:
+                    with open(os.path.expanduser("~/.mjai/.pending_overlay"), "w") as f:
+                        f.write("Hotkey needs Input Monitoring — System Settings → Privacy → Input Monitoring")
+                except Exception:
+                    pass
+        except Exception as e:
+            log.debug("Input Monitoring check skipped: %s", e)
 
     def _request_mic_permission(self):
         try:
@@ -122,11 +272,33 @@ class MJAIApp(rumps.App):
         except Exception as e:
             import logging; logging.getLogger(__name__).warning("Mic permission request failed: %s", e)
 
-    # ── Title ─────────────────────────────────────────────────────────────────
+    # ── Title (with focus timer) ───────────────────────────────────────────────
 
     def _mode_title(self) -> str:
         m = self.daemon.current_mode
-        return f"UnamOS · {m}" if m else "UnamOS"
+        if not m:
+            return "UnamOS"
+        elapsed = self._elapsed_in_mode()
+        if elapsed and elapsed >= 60:
+            mins = elapsed // 60
+            if mins >= 60:
+                h, m2 = divmod(mins, 60)
+                dur = f"{h}h{m2:02d}m" if m2 else f"{h}h"
+            else:
+                dur = f"{mins}m"
+            return f"UnamOS · {m} {dur}"
+        return f"UnamOS · {m}"
+
+    def _elapsed_in_mode(self) -> int | None:
+        """Seconds spent in the current mode, or None if unknown."""
+        try:
+            import json as _j
+            from datetime import datetime, timezone
+            state = _j.loads((Path.home() / ".mjai" / ".state.json").read_text())
+            start = datetime.fromisoformat(state.get("mode_start", ""))
+            return int((datetime.now(timezone.utc) - start).total_seconds())
+        except Exception:
+            return None
 
     # ── Direct switch from menu ───────────────────────────────────────────────
 
@@ -149,19 +321,47 @@ class MJAIApp(rumps.App):
         # Trigger signals from pynput thread
         try:
             sig = self._trigger_queue.get_nowait()
-            if sig == "start" and self._state == IDLE:
-                self._state = LISTENING
-                self._rec_stop.clear()
-                self.overlay.show(
-                    "UnamOS  ·  listening",
-                    color=NSColor.systemOrangeColor(),
-                )
-                threading.Thread(target=self._record_audio, daemon=True).start()
+            log.info("Hotkey signal: %s (state=%s)", sig, self._state)
+            if sig == "start":
+                if self._state == IDLE:
+                    self._state = LISTENING
+                    self._listen_started = time.time()
+                    self._rec_stop.clear()
+                    self._flash_title("🎤 listening…", 30)
+                    self.overlay.show(
+                        "UnamOS  ·  listening",
+                        color=NSColor.systemOrangeColor(),
+                    )
+                    # Pause music so the mic hears the user, not Spotify
+                    threading.Thread(target=self._duck_media, daemon=True).start()
+                    threading.Thread(target=self._record_audio, daemon=True).start()
+                elif self._state == LISTENING:
+                    if time.time() - self._listen_started < 1.2:
+                        # A rapid re-press right after starting is almost always
+                        # an accidental double-tap or key repeat — ignoring it
+                        # prevents the mic from dying the instant it opens.
+                        log.info("Hotkey: ignored re-press %.1fs into listening",
+                                 time.time() - self._listen_started)
+                    else:
+                        # Deliberate second tap ends a tap-started recording
+                        self._state = THINKING
+                        self._rec_stop.set()
+                        self._flash_title("🧠 thinking…", 30)
+                        self.overlay.update("UnamOS  ·  thinking")
+                elif self._state == THINKING:
+                    log.info("Hotkey: press ignored — still processing previous command")
 
             elif sig == "stop" and self._state == LISTENING:
-                self._state = THINKING
-                self._rec_stop.set()
-                self.overlay.update("UnamOS  ·  thinking")
+                if time.time() - self._listen_started < 0.8:
+                    # Quick tap — hands-free: keep recording until speech ends
+                    # (voice.record auto-stops on silence) or a second tap.
+                    pass
+                else:
+                    # Hold-to-talk: released after speaking
+                    self._state = THINKING
+                    self._rec_stop.set()
+                    self._flash_title("🧠 thinking…", 30)
+                    self.overlay.update("UnamOS  ·  thinking")
         except queue.Empty:
             pass
 
@@ -173,6 +373,14 @@ class MJAIApp(rumps.App):
             if kind == "title_update":
                 self.title = self._mode_title()
 
+            elif kind == "recording_stopped":
+                if self._state == LISTENING:
+                    self._state = THINKING
+                    self._flash_title("🧠 thinking…", 30)
+                    self.overlay.update("UnamOS  ·  thinking")
+                # Resume whatever we paused for the recording
+                threading.Thread(target=self._unduck_media, daemon=True).start()
+
             elif kind == "transcript":
                 text = item[1]
                 if text:
@@ -180,6 +388,7 @@ class MJAIApp(rumps.App):
                         target=self._call_claude, args=(text,), daemon=True
                     ).start()
                 else:
+                    self._flash_title("🤷 didn't catch that — tap and retry", 6)
                     self.overlay.update(
                         "UnamOS  ·  didn't catch that",
                         color=NSColor.systemGrayColor(),
@@ -193,18 +402,60 @@ class MJAIApp(rumps.App):
 
             elif kind == "workflow_running":
                 _, wf_name = item
+                self._flash_title(f"⚙️ {wf_name}…", 60)
                 self.overlay.update(f"Running  ·  {wf_name}")
                 self._overlay_hide_at = time.time() + 60  # keep showing while running
                 self._state = IDLE
 
             elif kind == "workflow_done":
                 _, msg = item
-                self.overlay.update(msg)
+                self._banner(msg)
+                self.overlay.hide()
+                self._overlay_hide_at = None
+
+            elif kind == "voice_result":
+                _, result = item
+                self._execute_voice_result(result)
+
+            elif kind == "voice_error":
+                _, err = item
+                self._flash_title("⚠️ voice error — try again", 6)
+                self.overlay.update("UnamOS  ·  error, try again",
+                                    color=NSColor.systemRedColor())
                 self._overlay_hide_at = time.time() + 5
+                self._state = IDLE
 
             elif kind == "status_update":
                 _, label = item
                 self._status_item.title = label
+
+            elif kind == "blocked_app":
+                _, app_name = item
+                self._banner(f"Focus on {self.daemon.current_mode} — hid {app_name}")
+
+            elif kind == "meeting_soon":
+                _, title, mins, join_url = item
+                self._banner(f"Meeting in {mins}m  ·  {title}")
+                # Auto-switch to COMMS mode if not already in it
+                if self.daemon.current_mode not in ("COMMS",):
+                    self._pre_meeting_mode = self.daemon.current_mode
+                    self.daemon.trigger_mode("COMMS")
+                    self.title = self._mode_title()
+
+            elif kind == "meeting_start":
+                _, title, join_url = item
+                self._banner(f"Starting  ·  {title[:35]}")
+
+            elif kind == "meeting_end":
+                _, title = item
+                # Restore pre-meeting mode if we switched for the meeting
+                if self._pre_meeting_mode:
+                    self.daemon.trigger_mode(self._pre_meeting_mode)
+                    self.title = self._mode_title()
+                    self._banner(f"Meeting ended — back to {self._pre_meeting_mode}")
+                    self._pre_meeting_mode = None
+                else:
+                    self._banner(f"Meeting ended  ·  {title[:35]}")
 
         except queue.Empty:
             pass
@@ -213,6 +464,20 @@ class MJAIApp(rumps.App):
         if self._overlay_hide_at and time.time() >= self._overlay_hide_at:
             self.overlay.hide()
             self._overlay_hide_at = None
+
+        # Restore menubar title after a flashed message
+        if self._title_restore_at and time.time() >= self._title_restore_at:
+            self.title = self._mode_title()
+            self._title_restore_at = None
+
+        # Watchdog: never let the voice state machine wedge. If we've been
+        # non-IDLE for 2 minutes, something hung — reset so the hotkey works.
+        if self._state != IDLE and time.time() - self._listen_started > 120:
+            log.warning("Voice state stuck in %s for >120s — resetting to IDLE", self._state)
+            self._rec_stop.set()
+            self._state = IDLE
+            self.title = self._mode_title()
+            self.overlay.hide()
 
         # Pending mode from workflow engine set_mode action
         _pending = os.path.expanduser("~/.mjai/.pending_mode")
@@ -223,10 +488,33 @@ class MJAIApp(rumps.App):
                 if mode:
                     errors = self.daemon.trigger_mode(mode)
                     self.title = self._mode_title()
-                    self.overlay.show(f"{mode}  —  via workflow")
-                    self._overlay_hide_at = time.time() + 5
+                    self._banner(f"{mode}  —  via workflow")
             except Exception as e:
                 log.warning("Pending mode error: %s", e)
+
+        # Pending messages from background services — a line-per-message queue.
+        # Drain one per poll tick (100ms) so bursts don't clobber each other.
+        # Legacy format "COLOR|message" still accepted; color is ignored.
+        _pending_overlay = os.path.expanduser("~/.mjai/.pending_overlay")
+        if (os.path.exists(_pending_overlay) and self._state == IDLE
+                and time.time() - getattr(self, "_last_banner_at", 0) >= 4):
+            self._last_banner_at = time.time()
+            try:
+                lines = [l for l in open(_pending_overlay).read().splitlines() if l.strip()]
+                if lines:
+                    raw, rest = lines[0].strip(), lines[1:]
+                    if rest:
+                        with open(_pending_overlay, "w") as f:
+                            f.write("\n".join(rest) + "\n")
+                    else:
+                        os.unlink(_pending_overlay)
+                    if "|" in raw and raw.split("|", 1)[0] in ("red", "yellow", "green", "blue", "orange", "gray"):
+                        raw = raw.split("|", 1)[1]
+                    self._banner(raw.strip())
+                else:
+                    os.unlink(_pending_overlay)
+            except Exception as e:
+                log.warning("Pending overlay error: %s", e)
 
         # Pending voice from iMessage trigger (e.g. "!deep work" → treat as spoken command)
         _pending_voice = os.path.expanduser("~/.mjai/.pending_voice")
@@ -276,50 +564,219 @@ class MJAIApp(rumps.App):
         self.daemon.trigger_mode("BOOT")
         self._result_queue.put(("title_update", None))
 
+    def _duck_media(self):
+        """Pause Spotify/Music while the mic is open — background thread, no AppKit."""
+        import subprocess
+        self._resume_apps = []
+        for app in ("Spotify", "Music"):
+            try:
+                r = subprocess.run(
+                    ["osascript", "-e",
+                     f'if application "{app}" is running then tell application "{app}" to get player state as text'],
+                    capture_output=True, text=True, timeout=2,
+                )
+                if r.stdout.strip() == "playing":
+                    subprocess.run(
+                        ["osascript", "-e", f'tell application "{app}" to pause'],
+                        capture_output=True, timeout=2,
+                    )
+                    self._resume_apps.append(app)
+            except Exception:
+                pass
+
+    def _unduck_media(self):
+        import subprocess
+        for app in getattr(self, "_resume_apps", []):
+            try:
+                subprocess.run(
+                    ["osascript", "-e", f'tell application "{app}" to play'],
+                    capture_output=True, timeout=2,
+                )
+            except Exception:
+                pass
+        self._resume_apps = []
+
     def _record_audio(self):
         audio = record(self._rec_stop)
+        # Recording may end on its own (silence detection in tap mode) —
+        # tell the main thread so the overlay flips to "thinking".
+        self._result_queue.put(("recording_stopped", None))
         transcript = transcribe(audio)
         self._result_queue.put(("transcript", transcript))
 
     def _call_claude(self, intent: str):
-        # First: check if a workflow matches the voice input
-        workflow = self._engine.find_by_voice(intent)
-        if workflow:
-            self._run_workflow_async(workflow, trigger="voice", extra_ctx={"voice_input": intent})
-            wf_name = workflow.get("name", "workflow")
-            self._result_queue.put(("workflow_running", wf_name))
-            return
-        # Otherwise: fall back to Claude mode suggestion
-        mode, rationale = self.daemon.claude_suggest(intent)
-        self._result_queue.put(("mode", mode, rationale))
+        # ALWAYS queue a result — a raised exception here would otherwise
+        # leave the state machine stuck in THINKING and the hotkey dead.
+        try:
+            # Check workflow voice trigger first
+            workflow = self._engine.find_by_voice(intent)
+            if workflow:
+                self._run_workflow_async(workflow, trigger="voice", extra_ctx={"voice_input": intent})
+                self._result_queue.put(("workflow_running", workflow.get("name", "workflow")))
+                return
 
-    # ── Apply mode ────────────────────────────────────────────────────────────
+            # Open-ended action engine
+            result = self.daemon.process_voice(intent)
+            self._result_queue.put(("voice_result", result))
+        except Exception as e:
+            log.warning("Voice processing failed: %s", e)
+            self._result_queue.put(("voice_error", str(e)))
 
-    def _apply(self, mode: str | None, rationale: str):
-        if mode is None:
-            self.overlay.update(
-                f"UnamOS  ·  {rationale or 'no match'}",
-                color=NSColor.systemGrayColor(),
-            )
-            self._overlay_hide_at = time.time() + 3
-            self._state = IDLE
-            return
+    # ── Execute voice result (main thread) ────────────────────────────────────
 
-        errors = self.daemon.trigger_mode(mode)
-        self.title = self._mode_title()
+    def _execute_voice_result(self, result: dict):
+        """Handle multi-action response from Claude on the main thread."""
+        actions   = result.get("actions", [])
+        response  = result.get("response", "")
+        mode_set  = None
 
-        display = f"{mode}  —  {rationale}" if rationale else mode
-        self.overlay.update(display, color=NSColor.systemGreenColor())
-        self._overlay_hide_at = time.time() + 6
+        for act in actions:
+            atype = act.get("type", "")
+
+            if atype == "set_mode":
+                mode = act.get("mode", "")
+                if mode in self.daemon.config.modes:
+                    errors = self.daemon.trigger_mode(mode)
+                    mode_set = mode
+                    self.title = self._mode_title()
+                    if errors:
+                        log.warning("Mode errors: %s", errors)
+
+            elif atype == "open_app":
+                app = act.get("app", "")
+                threading.Thread(
+                    target=lambda a=app: __import__("subprocess").run(["open", "-a", a]),
+                    daemon=True
+                ).start()
+
+            elif atype == "open_url":
+                url = act.get("url", "")
+                threading.Thread(
+                    target=lambda u=url: __import__("subprocess").run(["open", u]),
+                    daemon=True
+                ).start()
+
+            elif atype == "send_imessage":
+                to  = act.get("to", "")
+                msg = act.get("message", "")
+                threading.Thread(
+                    target=self._send_imessage, args=(to, msg), daemon=True
+                ).start()
+
+            elif atype == "shell":
+                cmd = act.get("command", "")
+                threading.Thread(
+                    target=lambda c=cmd: __import__("subprocess").run(c, shell=True),
+                    daemon=True
+                ).start()
+
+            elif atype == "run_workflow":
+                name = act.get("name", "")
+                wf = self._engine._workflows.get(name)
+                if wf:
+                    self._run_workflow_async(wf, "voice")
+
+            elif atype == "notify":
+                msg = act.get("message", "")
+                threading.Thread(
+                    target=lambda m=msg: __import__("subprocess").run(
+                        ["osascript", "-e", f'display notification "{m}" with title "UnamOS"']
+                    ), daemon=True
+                ).start()
+
+            elif atype == "speak":
+                text = act.get("text", "")
+                if os.path.exists(os.path.expanduser("~/.mjai/.tts_off")):
+                    # TTS muted — response text shows in the overlay below instead
+                    response = response or text
+                else:
+                    threading.Thread(
+                        target=lambda t=text: __import__("subprocess").run(["say", "-v", "Samantha", t]),
+                        daemon=True
+                    ).start()
+
+            elif atype == "answer":
+                response = act.get("text", response)
+
+        color = NSColor.systemGreenColor() if mode_set else NSColor.systemCyanColor()
+        label = response or (f"{mode_set} mode" if mode_set else "done")
+        self._flash_title(f"✅ {label[:60]}", 8)
+        self.overlay.update(label[:60], color=color)
+        self._overlay_hide_at = time.time() + (6 if mode_set else 4)
         self._state = IDLE
 
-        if errors:
-            rumps.alert("UnamOS", f"{len(errors)} action(s) failed. Check ~/.mjai/action.log")
+    def _send_imessage(self, to: str, message: str):
+        """Send an iMessage via AppleScript. Resolves contact name to number/email."""
+        # Try to resolve contact name → phone/email via Contacts
+        script_resolve = f'''
+        tell application "Contacts"
+            set thePeople to people whose name contains "{to}"
+            if (count of thePeople) > 0 then
+                set thePerson to item 1 of thePeople
+                set thePhones to phones of thePerson
+                if (count of thePhones) > 0 then
+                    return value of item 1 of thePhones
+                end if
+                set theEmails to emails of thePerson
+                if (count of theEmails) > 0 then
+                    return value of item 1 of theEmails
+                end if
+            end if
+            return "{to}"
+        end tell
+        '''
+        try:
+            r = __import__("subprocess").run(
+                ["osascript", "-e", script_resolve],
+                capture_output=True, text=True, timeout=5
+            )
+            handle = r.stdout.strip() or to
+        except Exception:
+            handle = to
+
+        escaped_msg = message.replace('"', '\\"')
+        script_send = f'''
+        tell application "Messages"
+            set theService to 1st service whose service type = iMessage
+            set theBuddy to buddy "{handle}" of theService
+            send "{escaped_msg}" to theBuddy
+        end tell
+        '''
+        try:
+            __import__("subprocess").run(
+                ["osascript", "-e", script_send],
+                capture_output=True, text=True, timeout=10
+            )
+            log.info("iMessage sent to %s", handle)
+        except Exception as e:
+            log.warning("iMessage failed: %s", e)
 
     # ── Menu refresh ──────────────────────────────────────────────────────────
 
     def _refresh_menu(self, _=None):
         """Update dynamic menu items — runs on main thread via rumps.Timer."""
+        # Update title with current focus time every 10s — but never clobber
+        # an in-flight flashed message (listening/thinking/banner text).
+        if not self._title_restore_at:
+            self.title = self._mode_title()
+        # Keep the pill's mode chip in sync (main thread — safe)
+        try:
+            self.overlay.set_mode(self.daemon.current_mode or "")
+        except Exception:
+            pass
+
+        # Hotkey listener health check: pynput's tap can die silently
+        # (event-tap timeout, TCC churn). Restart it if the thread is gone.
+        try:
+            if self._hotkey is not None and not self._hotkey.is_alive():
+                log.warning("Hotkey listener thread died — restarting it")
+                self._hotkey = start_listener(
+                    self.daemon.config.hotkey,
+                    on_start=lambda: self._trigger_queue.put("start"),
+                    on_stop=lambda: self._trigger_queue.put("stop"),
+                )
+        except Exception as e:
+            log.warning("Hotkey listener health check failed: %s", e)
         # Network checks in background; results posted via queue
         threading.Thread(target=self._check_services, daemon=True).start()
         # Menu tree updates must happen here (main thread)
@@ -395,7 +852,106 @@ class MJAIApp(rumps.App):
                 self._overlay_hide_at = time.time() + 60
         return _trigger
 
+    # ── App enforcer ──────────────────────────────────────────────────────────
+
+    def _wire_enforcer_callback(self):
+        """Runs 5s after startup so the engine loop is ready."""
+        try:
+            from engine.server import _engine as _srv_engine
+            if _srv_engine and hasattr(_srv_engine, "_enforcer"):
+                _srv_engine._enforcer.set_notify_callback(self._on_blocked_app)
+                log.info("App enforcer callback wired.")
+        except Exception as e:
+            log.debug("Enforcer wire failed: %s", e)
+
+    def _on_blocked_app(self, app_name: str):
+        """Called from enforcer thread when a distraction is hidden."""
+        self._result_queue.put(("blocked_app", app_name))
+
+    # ── Calendar hooks (called from engine thread, posted to main via queue) ──
+
+    def _on_meeting_soon(self, event: dict):
+        """Called ~5 min before a meeting. Posts to result queue → main thread."""
+        mins = max(1, int((event["start"].timestamp() - time.time()) / 60))
+        title = event["title"][:40]
+        self._result_queue.put(("meeting_soon", title, mins, event.get("join_url")))
+
+    def _on_meeting_start(self, event: dict):
+        """Called at meeting start. Posts to main thread."""
+        self._result_queue.put(("meeting_start", event["title"][:40], event.get("join_url")))
+
+    def _on_meeting_end(self, event: dict):
+        """Called when meeting ends. Posts to main thread."""
+        self._result_queue.put(("meeting_end", event["title"][:40]))
+
+    # ── Proactive nudges ──────────────────────────────────────────────────────
+
+    def _check_nudge(self, _=None):
+        """Every 60s: check if a proactive suggestion is warranted."""
+        if self._state != IDLE:
+            return
+        try:
+            import json as _json
+            state = _json.loads((Path.home() / ".mjai" / ".state.json").read_text())
+            from datetime import datetime, timezone
+            start = datetime.fromisoformat(state.get("mode_start", ""))
+            mins = int((datetime.now(timezone.utc) - start).total_seconds() / 60)
+            mode = state.get("current_mode", "")
+
+            if mode == "DEEP" and mins >= 90 and mins % 30 == 0:
+                self._banner("90+ min in DEEP — time for a break?")
+            elif mode == "REST" and mins >= 20:
+                self._banner("Back in the zone?  Press hotkey anytime.")
+
+            # Meeting detection — check if comms/meeting apps are active
+            self._check_meeting()
+        except Exception:
+            pass
+
+    def _check_meeting(self):
+        """Detect if a video call is active and suggest COMMS mode."""
+        meeting_apps = {"zoom", "teams", "webex", "google meet", "facetime", "discord"}
+        try:
+            r = __import__("subprocess").run(
+                ["osascript", "-e",
+                 'tell app "System Events" to name of first process whose frontmost is true'],
+                capture_output=True, text=True, timeout=2
+            )
+            active = r.stdout.strip().lower()
+            if any(m in active for m in meeting_apps):
+                if self.daemon.current_mode not in ("COMMS", "FLOW"):
+                    self.overlay.show(
+                        f"Meeting detected — switch to COMMS?",
+                        color=NSColor.systemYellowColor(),
+                    )
+                    self._overlay_hide_at = time.time() + 8
+        except Exception:
+            pass
+
     # ── Menu items ────────────────────────────────────────────────────────────
+
+    def _reload_config(self, _):
+        """Reload ~/.mjai/config.yaml without restarting."""
+        try:
+            self.daemon.reload_config()
+            self.overlay.show("Config reloaded", color=NSColor.systemGreenColor())
+            self._overlay_hide_at = time.time() + 3.0
+            log.info("Config reloaded from menu")
+        except Exception as e:
+            log.warning("Config reload failed: %s", e)
+            rumps.alert("UnamOS", f"Config reload failed: {e}")
+
+    def _test_overlay(self, _):
+        """Show the overlay for 8s so the user can verify it renders correctly."""
+        self.overlay.show("UnamOS  ·  overlay test")
+        self._overlay_hide_at = time.time() + 8.0
+
+    def _toggle_dashboard(self, _):
+        """Open / close the UnamOS web dashboard in a floating native window."""
+        if self._dashboard is None:
+            from dashboard_window import DashboardWindow
+            self._dashboard = DashboardWindow()
+        self._dashboard.toggle()
 
     @rumps.clicked("About")
     def about(self, _):
