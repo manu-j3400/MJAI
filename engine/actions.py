@@ -76,6 +76,8 @@ async def run_action(step: dict, ctx: dict) -> dict:
             return await _fetch_web(step, ctx)
         elif action_type == "read_imessages":
             return await _read_imessages(step, ctx)
+        elif action_type == "activity_summary":
+            return await _activity_summary(step, ctx)
         else:
             log.warning("Unknown action type: %s", action_type)
             return {"error": f"unknown action: {action_type}"}
@@ -127,6 +129,17 @@ async def _shell(step: dict, ctx: dict) -> dict:
     output_key = step.get("output_key", step.get("id", "shell_output"))
     log.info("shell %s → %s", cmd[0], output[:80])
     return {output_key: output, f"{output_key}_exit": proc.returncode}
+
+
+async def _activity_summary(step: dict, ctx: dict) -> dict:
+    """Compact stats of the day's tracked activity (apps, sites, searches)."""
+    from engine.activity_tracker import summarize_day
+    day = _render(str(step.get("day", "")), ctx) or None
+    loop = asyncio.get_event_loop()
+    text = await loop.run_in_executor(None, summarize_day, day)
+    output_key = step.get("output_key", step.get("id", "activity"))
+    log.info("activity_summary: %d chars", len(text))
+    return {output_key: text}
 
 
 async def _http(step: dict, ctx: dict) -> dict:

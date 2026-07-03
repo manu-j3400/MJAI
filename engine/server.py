@@ -232,6 +232,13 @@ Max 30 words."""
     asyncio.create_task(_engine._wifi_watcher.run())
     log.info("WiFi mode watcher started.")
 
+    # 10. Activity tracker — local-only log of apps/sites/searches for
+    # pattern learning (day_review workflow mines it nightly)
+    from engine.activity_tracker import ActivityTracker
+    _engine._activity = ActivityTracker()
+    asyncio.create_task(_engine._activity.run())
+    log.info("Activity tracker started.")
+
     log.info("UnamOS engine fully booted.")
 
 
