@@ -17,6 +17,9 @@ MJAI_DIR = Path.home() / ".mjai"
 ACTIONS_DIR = MJAI_DIR / "actions"
 STATE_PATH = MJAI_DIR / ".state.json"
 LOG_PATH = MJAI_DIR / "action.log"
+VOICE_CTX_PATH = MJAI_DIR / ".voice_context.json"
+VOICE_CTX_WINDOW = 10 * 60   # follow-ups make sense within 10 minutes
+VOICE_CTX_KEEP = 6           # exchanges kept on disk
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -288,6 +291,33 @@ class Daemon:
 
         return "\n".join(lines)
 
+    # ── Conversation continuity ───────────────────────────────────────────────
+
+    def _recent_exchanges(self) -> list:
+        """Exchanges from the last VOICE_CTX_WINDOW seconds, oldest first."""
+        try:
+            items = json.loads(VOICE_CTX_PATH.read_text())
+            now = datetime.now().timestamp()
+            return [x for x in items if now - x.get("ts", 0) <= VOICE_CTX_WINDOW]
+        except Exception:
+            return []
+
+    def remember_exchange(self, transcript: str, response: str):
+        """Persist a voice exchange so follow-ups ('do that again', 'and also…')
+        can resolve. Called after every voice command, workflow or open-ended."""
+        try:
+            items = []
+            if VOICE_CTX_PATH.exists():
+                items = json.loads(VOICE_CTX_PATH.read_text())
+            items.append({
+                "ts": datetime.now().timestamp(),
+                "user": transcript[:300],
+                "assistant": (response or "")[:400],
+            })
+            VOICE_CTX_PATH.write_text(json.dumps(items[-VOICE_CTX_KEEP:]))
+        except Exception as e:
+            log.debug("voice context save failed: %s", e)
+
     def process_voice(self, transcript: str) -> dict:
         """
         Open-ended voice → action engine.
@@ -297,11 +327,19 @@ class Daemon:
         context = self._gather_context()
         modes_desc = self.config.mode_list_for_claude()
 
+        convo = ""
+        recent = self._recent_exchanges()
+        if recent:
+            lines = [f"user: {x['user']}\nyou: {x['assistant']}" for x in recent]
+            convo = ("\n--- RECENT CONVERSATION (newest last — use it to resolve "
+                     "follow-ups like 'that', 'it', 'again', 'and also') ---\n"
+                     + "\n".join(lines) + "\n")
+
         prompt = f"""{self.config.claude_system_prompt}
 
 --- USER CONTEXT ---
 {context}
-
+{convo}
 --- AVAILABLE MODES ---
 {modes_desc}
 
@@ -325,6 +363,11 @@ class Daemon:
                 data["actions"] = [data]
             data.setdefault("actions", [])
             data.setdefault("response", "")
+            self.remember_exchange(
+                transcript,
+                data["response"] or ", ".join(
+                    a.get("type", "?") for a in data["actions"]) or "done",
+            )
             return data
         except json.JSONDecodeError as e:
             raw = result.stdout[:200] if 'result' in dir() else ""

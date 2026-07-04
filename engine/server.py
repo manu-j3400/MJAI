@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from engine.workflow import WorkflowEngine
 
@@ -239,6 +239,12 @@ Max 30 words."""
     asyncio.create_task(_engine._activity.run())
     log.info("Activity tracker started.")
 
+    # 11. Proactive nudger — learned patterns + live behavior → rare, timely nudges
+    from engine.proactive import ProactiveNudger
+    _engine._proactive = ProactiveNudger()
+    asyncio.create_task(_engine._proactive.run())
+    log.info("Proactive nudger started.")
+
     log.info("UnamOS engine fully booted.")
 
 
@@ -332,7 +338,43 @@ async def status():
     except Exception:
         checks["windows"] = {"status": "not configured"}
 
-    return {"status": "ok", "services": checks, "timestamp": datetime.now().isoformat()}
+    # Current mode (from ~/.mjai/.state.json)
+    mode = ""
+    try:
+        import json as _json
+        state = _json.loads((Path.home() / ".mjai" / ".state.json").read_text())
+        mode = state.get("current_mode", "")
+    except Exception:
+        pass
+
+    return {"status": "ok", "mode": mode, "services": checks,
+            "timestamp": datetime.now().isoformat()}
+
+
+@app.get("/api/activity/today")
+async def activity_today():
+    """Structured activity stats for today (events, time-per-app, sites,
+    searches, hourly histogram) — from ~/.mjai/activity/YYYY-MM-DD.jsonl."""
+    from engine.activity_tracker import summarize_day_data
+    try:
+        return summarize_day_data()
+    except Exception as e:
+        raise HTTPException(500, f"activity summary failed: {e}")
+
+
+@app.get("/api/activity/summary")
+async def activity_summary(day: Optional[str] = None):
+    """Plain-text activity summary for a day (?day=YYYY-MM-DD, default today)."""
+    from engine.activity_tracker import summarize_day
+    if day:
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, "day must be YYYY-MM-DD")
+    try:
+        return PlainTextResponse(summarize_day(day))
+    except Exception as e:
+        raise HTTPException(500, f"activity summary failed: {e}")
 
 
 @app.get("/api/runs")

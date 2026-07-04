@@ -203,6 +203,13 @@ async def _claude(step: dict, ctx: dict) -> dict:
     )
     stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
     text = stdout.decode().strip()
+    # Auth/CLI failures must fail the step loudly — otherwise error strings
+    # get stored in memory as if they were results (seen with
+    # "Not logged in · Please run /login" persisted by paper_pulse).
+    lowered = text.lower()
+    if not text or "not logged in" in lowered or "please run /login" in lowered:
+        log.error("claude action failed: %r", text[:120] or "(empty output)")
+        raise RuntimeError(f"claude CLI failed: {text[:120] or 'empty output'}")
     output_key = step.get("output_key", step.get("id", "claude_response"))
     log.info("claude → %s...", text[:60])
     return {output_key: text}

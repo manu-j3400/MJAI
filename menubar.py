@@ -613,6 +613,7 @@ class MJAIApp(rumps.App):
             if workflow:
                 self._run_workflow_async(workflow, trigger="voice", extra_ctx={"voice_input": intent})
                 self._result_queue.put(("workflow_running", workflow.get("name", "workflow")))
+                self.daemon.remember_exchange(intent, f"ran workflow {workflow.get('name')}")
                 return
 
             # Open-ended action engine

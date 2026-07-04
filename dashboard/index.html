@@ -5,77 +5,269 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>UnamOS</title>
 <style>
+  :root {
+    --bg: #0e0e12;
+    --panel: #1d1d22;
+    --border: rgba(255,255,255,0.08);
+    --text: #e6e6ea;
+    --text-2: #9a9aa3;
+    --text-3: #6b6b74;
+    --accent: #f07352;
+    --deep: #8c94ff;
+    --flow: #59d9b3;
+    --rest: #9e9ead;
+    --boot: #f2b84d;
+    --ok: #59d9b3;
+    --err: #f07352;
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: #0d0d12; color: #e2e2e8; font-family: -apple-system, BlinkMacSystemFont, "SF Pro", sans-serif; min-height: 100vh; }
-  header { padding: 20px 32px; border-bottom: 1px solid #1e1e2e; display: flex; align-items: center; gap: 16px; }
-  header h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.3px; color: #fff; }
-  header .dot { width: 8px; height: 8px; border-radius: 50%; background: #3dd68c; box-shadow: 0 0 8px #3dd68c88; }
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding: 24px 32px; max-width: 1200px; }
-  .card { background: #13131f; border: 1px solid #1e1e2e; border-radius: 12px; padding: 20px; }
-  .card h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #666; margin-bottom: 16px; }
-  .status-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .svc { background: #0d0d12; border-radius: 8px; padding: 12px 14px; display: flex; align-items: center; gap: 10px; }
-  .svc-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-  .svc-dot.ok { background: #3dd68c; }
-  .svc-dot.err { background: #f87171; }
-  .svc-dot.loading { background: #666; animation: pulse 1s infinite; }
-  .svc-name { font-size: 13px; color: #ccc; font-weight: 500; }
-  .svc-detail { font-size: 11px; color: #555; margin-top: 2px; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro", "Helvetica Neue", sans-serif;
+    min-height: 100vh; font-size: 14px;
+  }
+
+  header {
+    padding: 16px 28px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 14px;
+  }
+  header h1 { font-size: 16px; font-weight: 700; letter-spacing: -0.2px; color: var(--text); }
+  .hdr-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); flex-shrink: 0; }
+  .hdr-dot.ok  { background: var(--ok);  box-shadow: 0 0 8px rgba(89,217,179,.5); }
+  .hdr-dot.err { background: var(--err); box-shadow: 0 0 8px rgba(240,115,82,.5); }
+  .mode-chip {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 4px 12px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel);
+    font-size: 12px; font-weight: 600; color: var(--text); letter-spacing: .4px;
+  }
+  .mode-chip .mode-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); }
+  .reload-btn {
+    margin-left: auto; font-size: 12px; padding: 5px 14px; border-radius: 7px;
+    background: var(--panel); border: 1px solid var(--border); color: var(--text-2); cursor: pointer;
+  }
+  .reload-btn:hover { color: var(--text); border-color: rgba(255,255,255,0.16); }
+
+  /* Status strip */
+  .strip {
+    display: flex; flex-wrap: wrap; gap: 8px;
+    padding: 14px 28px; border-bottom: 1px solid var(--border);
+  }
+  .svc {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 12px; font-size: 12px;
+  }
+  .svc-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); flex-shrink: 0; }
+  .svc-dot.ok { background: var(--ok); }
+  .svc-dot.err { background: var(--err); }
+  .svc-dot.loading { animation: pulse 1.2s infinite; }
+  .svc-name { color: var(--text); font-weight: 600; }
+  .svc-detail { color: var(--text-3); font-size: 11px; }
   @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.3; } }
-  .wf-list { display: flex; flex-direction: column; gap: 8px; }
-  .wf { background: #0d0d12; border-radius: 8px; padding: 12px 14px; display: flex; align-items: center; justify-content: space-between; cursor: pointer; transition: background .15s; }
-  .wf:hover { background: #18182a; }
-  .wf-name { font-size: 13px; font-weight: 600; color: #e2e2e8; }
-  .wf-desc { font-size: 11px; color: #555; margin-top: 2px; }
-  .wf-triggers { display: flex; gap: 4px; }
-  .tag { font-size: 10px; padding: 2px 7px; border-radius: 4px; background: #1e1e2e; color: #888; }
-  .run-btn { font-size: 11px; padding: 4px 12px; border-radius: 6px; background: #2563eb22; border: 1px solid #2563eb44; color: #60a5fa; cursor: pointer; transition: all .15s; }
-  .run-btn:hover { background: #2563eb44; }
-  .runs-table { width: 100%; border-collapse: collapse; }
-  .runs-table th { font-size: 10px; text-transform: uppercase; letter-spacing: 1px; color: #555; padding: 4px 8px; text-align: left; }
-  .runs-table td { font-size: 12px; color: #aaa; padding: 8px 8px; border-top: 1px solid #1e1e2e; }
-  .status-badge { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 10px; font-weight: 600; }
-  .status-badge.completed { background: #0d2d1a; color: #3dd68c; }
-  .status-badge.failed { background: #2d0d0d; color: #f87171; }
-  .status-badge.running { background: #0d1e2d; color: #60a5fa; }
-  .toast { position: fixed; bottom: 24px; right: 24px; background: #1e1e2e; border: 1px solid #2e2e3e; border-radius: 10px; padding: 12px 18px; font-size: 13px; color: #e2e2e8; transform: translateY(60px); opacity: 0; transition: all .3s; pointer-events: none; }
-  .toast.show { transform: translateY(0); opacity: 1; }
-  .reload-btn { margin-left: auto; font-size: 11px; padding: 4px 12px; border-radius: 6px; background: #1e1e2e; border: 1px solid #2e2e3e; color: #888; cursor: pointer; }
-  .reload-btn:hover { color: #ccc; }
+
+  .grid {
+    display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    gap: 16px; padding: 20px 28px; max-width: 1240px; margin: 0 auto;
+  }
+  @media (max-width: 880px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 18px 20px; min-width: 0;
+  }
+  .card h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 1.2px;
+    color: var(--text-3); margin-bottom: 14px; font-weight: 600;
+  }
+  .card h3 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
+    color: var(--text-3); margin: 18px 0 8px; font-weight: 600;
+  }
   .full-width { grid-column: 1 / -1; }
+  .muted { color: var(--text-3); font-size: 13px; }
+
+  /* Activity stat row */
+  .stat-row { display: flex; gap: 28px; margin-bottom: 6px; }
+  .stat .stat-label { font-size: 11px; color: var(--text-3); margin-bottom: 2px; }
+  .stat .stat-value { font-size: 22px; font-weight: 600; color: var(--text); }
+
+  /* App bars */
+  .bars { display: flex; flex-direction: column; gap: 6px; }
+  .bar-row { display: grid; grid-template-columns: 130px 1fr 56px; align-items: center; gap: 10px; }
+  .bar-label {
+    font-size: 12px; color: var(--text-2); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; text-align: right;
+  }
+  .bar-track { height: 14px; position: relative; }
+  .bar-fill {
+    height: 14px; background: var(--accent);
+    border-radius: 0 4px 4px 0;           /* rounded data-end, square baseline */
+    min-width: 2px; transition: width .4s ease;
+  }
+  .bar-value { font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+
+  /* Sparkline */
+  .spark-wrap { position: relative; }
+  .spark-axis {
+    display: flex; justify-content: space-between;
+    font-size: 10px; color: var(--text-3); margin-top: 2px; padding: 0 2px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tooltip {
+    position: absolute; pointer-events: none; display: none;
+    background: #26262c; border: 1px solid var(--border); border-radius: 6px;
+    padding: 4px 9px; font-size: 11px; color: var(--text); white-space: nowrap;
+    transform: translate(-50%, -130%); z-index: 5;
+  }
+
+  /* Sites + searches */
+  .site-list, .search-list { display: flex; flex-direction: column; gap: 5px; }
+  .site-row { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; }
+  .site-domain { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .site-count { color: var(--text-3); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .search-item {
+    font-size: 12px; color: var(--text-2);
+    padding: 5px 10px; background: rgba(255,255,255,0.03);
+    border: 1px solid var(--border); border-radius: 6px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
+  /* Workflows */
+  .wf-list { display: flex; flex-direction: column; gap: 8px; }
+  .wf {
+    background: rgba(255,255,255,0.03); border: 1px solid var(--border);
+    border-radius: 8px; padding: 11px 13px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .wf-name { font-size: 13px; font-weight: 600; color: var(--text); }
+  .wf-desc { font-size: 11px; color: var(--text-3); margin-top: 2px; }
+  .wf-triggers { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
+  .tag {
+    font-size: 10px; padding: 2px 7px; border-radius: 4px;
+    background: rgba(255,255,255,0.06); color: var(--text-2);
+  }
+  .run-btn {
+    font-size: 11px; font-weight: 600; padding: 5px 14px; border-radius: 6px;
+    background: rgba(240,115,82,0.12); border: 1px solid rgba(240,115,82,0.35);
+    color: var(--accent); cursor: pointer; flex-shrink: 0; transition: background .15s;
+  }
+  .run-btn:hover { background: rgba(240,115,82,0.25); }
+
+  /* Runs table */
+  .runs-scroll { overflow-x: auto; }
+  .runs-table { width: 100%; border-collapse: collapse; min-width: 480px; }
+  .runs-table th {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 1px;
+    color: var(--text-3); padding: 4px 8px; text-align: left; font-weight: 600;
+  }
+  .runs-table td {
+    font-size: 12px; color: var(--text-2); padding: 8px;
+    border-top: 1px solid var(--border); font-variant-numeric: tabular-nums;
+  }
+  .status-badge {
+    display: inline-block; padding: 1px 8px; border-radius: 4px;
+    font-size: 10px; font-weight: 600;
+  }
+  .status-badge.completed { background: rgba(89,217,179,0.12); color: var(--flow); }
+  .status-badge.failed    { background: rgba(240,115,82,0.12); color: var(--err); }
+  .status-badge.running   { background: rgba(140,148,255,0.12); color: var(--deep); }
+
+  .toast {
+    position: fixed; bottom: 24px; right: 24px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 18px; font-size: 13px; color: var(--text);
+    transform: translateY(60px); opacity: 0; transition: all .3s; pointer-events: none; z-index: 20;
+  }
+  .toast.show { transform: translateY(0); opacity: 1; }
 </style>
 </head>
 <body>
+
 <header>
-  <div class="dot" id="hdrDot"></div>
+  <div class="hdr-dot" id="hdrDot"></div>
   <h1>UnamOS</h1>
-  <button class="reload-btn" onclick="loadAll()">Refresh</button>
+  <span class="mode-chip" id="modeChip" hidden>
+    <span class="mode-dot" id="modeDot"></span><span id="modeName"></span>
+  </span>
+  <button class="reload-btn" id="refreshBtn">Refresh</button>
 </header>
+
+<div class="strip" id="services">
+  <div class="svc"><div class="svc-dot loading"></div><span class="svc-name">Loading&hellip;</span></div>
+</div>
+
 <div class="grid">
+
   <div class="card">
-    <h2>Services</h2>
-    <div class="status-grid" id="services">
-      <div class="svc"><div class="svc-dot loading"></div><div><div class="svc-name">Loading…</div></div></div>
+    <h2>Activity today</h2>
+    <div class="stat-row">
+      <div class="stat">
+        <div class="stat-label">Context switches</div>
+        <div class="stat-value" id="actEvents">&ndash;</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Active time</div>
+        <div class="stat-value" id="actTime">&ndash;</div>
+      </div>
     </div>
+
+    <h3>Time per app</h3>
+    <div class="bars" id="appBars"><span class="muted">Loading&hellip;</span></div>
+
+    <h3>Hourly activity</h3>
+    <div class="spark-wrap" id="sparkWrap">
+      <svg id="spark" width="100%" height="64" viewBox="0 0 480 64" preserveAspectRatio="none"></svg>
+      <div class="tooltip" id="sparkTip"></div>
+      <div class="spark-axis"><span>0:00</span><span>6:00</span><span>12:00</span><span>18:00</span><span>23:00</span></div>
+    </div>
+
+    <h3>Top sites</h3>
+    <div class="site-list" id="sites"><span class="muted">&ndash;</span></div>
+
+    <h3>Recent searches</h3>
+    <div class="search-list" id="searches"><span class="muted">&ndash;</span></div>
   </div>
+
   <div class="card">
     <h2>Workflows</h2>
-    <div class="wf-list" id="workflows">
-      <div style="color:#555;font-size:13px">Loading…</div>
-    </div>
+    <div class="wf-list" id="workflows"><span class="muted">Loading&hellip;</span></div>
   </div>
+
   <div class="card full-width">
     <h2>Recent runs</h2>
-    <table class="runs-table">
-      <thead><tr><th>Workflow</th><th>Trigger</th><th>Status</th><th>Started</th><th>Steps</th></tr></thead>
-      <tbody id="runs"><tr><td colspan="5" style="color:#555;text-align:center;padding:20px">No runs yet</td></tr></tbody>
-    </table>
+    <div class="runs-scroll">
+      <table class="runs-table">
+        <thead><tr><th>Workflow</th><th>Trigger</th><th>Status</th><th>Started</th><th>Steps</th></tr></thead>
+        <tbody id="runs"><tr><td colspan="5" class="muted" style="text-align:center;padding:18px">No runs yet</td></tr></tbody>
+      </table>
+    </div>
   </div>
+
 </div>
+
 <div class="toast" id="toast"></div>
 
 <script>
 const $ = id => document.getElementById(id);
+
+const MODE_COLORS = {
+  DEEP: '#8c94ff',
+  FLOW: '#59d9b3',
+  REST: '#9e9ead',
+  BOOT: '#f2b84d',
+};
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function fmtSecs(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  if (h) return `${h}h ${String(m).padStart(2, '0')}m`;
+  return m ? `${m}m` : (s > 0 ? '<1m' : '0m');
+}
 
 function showToast(msg) {
   const t = $('toast');
@@ -84,77 +276,198 @@ function showToast(msg) {
   setTimeout(() => t.classList.remove('show'), 3000);
 }
 
+/* ── Status strip ─────────────────────────────────────────── */
+
 async function loadStatus() {
   try {
-    const r = await fetch('/api/status');
-    const d = await r.json();
-    const svcs = d.services;
-    const el = $('services');
-    el.innerHTML = Object.entries(svcs).map(([k, v]) => {
-      const ok = v.status === 'ok' || typeof v === 'number';
-      const dot = ok ? 'ok' : (v.status === 'offline' ? 'err' : 'err');
-      const detail = k === 'ollama' ? (v.models || []).slice(0,2).join(', ') :
-                     k === 'workflows' ? `${v} loaded` : (v.status || '');
-      return `<div class="svc"><div class="svc-dot ${dot}"></div><div><div class="svc-name">${k}</div><div class="svc-detail">${detail}</div></div></div>`;
+    const d = await (await fetch('/api/status')).json();
+    $('hdrDot').className = 'hdr-dot ok';
+
+    // Mode chip
+    const mode = (d.mode || '').toUpperCase();
+    if (mode) {
+      $('modeChip').hidden = false;
+      $('modeName').textContent = mode;
+      $('modeDot').style.background = MODE_COLORS[mode] || 'var(--text-3)';
+    } else {
+      $('modeChip').hidden = true;
+    }
+
+    const svcs = d.services || {};
+    $('services').innerHTML = Object.entries(svcs).map(([k, v]) => {
+      if (k === 'workflows') {
+        return `<div class="svc"><div class="svc-dot ok"></div>` +
+               `<span class="svc-name">workflows</span><span class="svc-detail">${Number(v) || 0} loaded</span></div>`;
+      }
+      const st = (v && v.status) || 'unknown';
+      const ok = st === 'ok' || st === 'connected';
+      const detail = k === 'ollama'
+        ? (v.models || []).slice(0, 2).join(', ')
+        : (k === 'unamosvos' ? (v.version || '') : st);
+      return `<div class="svc"><div class="svc-dot ${ok ? 'ok' : 'err'}"></div>` +
+             `<span class="svc-name">${esc(k)}</span><span class="svc-detail">${esc(detail)}</span></div>`;
     }).join('');
-  } catch(e) {
-    $('services').innerHTML = '<div class="svc"><div class="svc-dot err"></div><div class="svc-name">Engine offline</div></div>';
+  } catch (e) {
+    $('hdrDot').className = 'hdr-dot err';
+    $('services').innerHTML =
+      '<div class="svc"><div class="svc-dot err"></div><span class="svc-name">Engine offline</span></div>';
   }
 }
+
+/* ── Activity ─────────────────────────────────────────────── */
+
+let hourlyData = new Array(24).fill(0);
+
+async function loadActivity() {
+  try {
+    const d = await (await fetch('/api/activity/today')).json();
+
+    $('actEvents').textContent = d.events || 0;
+    const totalSecs = (d.apps || []).reduce((s, a) => s + a.seconds, 0);
+    $('actTime').textContent = totalSecs ? fmtSecs(totalSecs) : '0m';
+
+    // App bars — single-series magnitude, accent hue, value at the tip
+    const apps = (d.apps || []).slice(0, 8);
+    const max = Math.max(1, ...apps.map(a => a.seconds));
+    $('appBars').innerHTML = apps.length ? apps.map(a => `
+      <div class="bar-row" title="${esc(a.app)}: ${fmtSecs(a.seconds)}">
+        <div class="bar-label">${esc(a.app)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.max(1, a.seconds / max * 100)}%"></div></div>
+        <div class="bar-value">${fmtSecs(a.seconds)}</div>
+      </div>
+    `).join('') : '<span class="muted">No activity yet today</span>';
+
+    // Hourly sparkline
+    hourlyData = (d.hourly && d.hourly.length === 24) ? d.hourly : new Array(24).fill(0);
+    drawSpark(hourlyData);
+
+    // Top sites
+    const sites = (d.sites || []).slice(0, 6);
+    $('sites').innerHTML = sites.length ? sites.map(s => `
+      <div class="site-row"><span class="site-domain">${esc(s.domain)}</span><span class="site-count">${s.count}&times;</span></div>
+    `).join('') : '<span class="muted">No sites yet</span>';
+
+    // Recent searches — most recent first, de-dupe consecutive repeats
+    const raw = (d.searches || []);
+    const deduped = raw.filter((s, i) => i === 0 || s !== raw[i - 1]);
+    const recent = deduped.slice(-8).reverse();
+    $('searches').innerHTML = recent.length ? recent.map(s =>
+      `<div class="search-item" title="${esc(s)}">${esc(s)}</div>`
+    ).join('') : '<span class="muted">No searches yet</span>';
+  } catch (e) {
+    $('appBars').innerHTML = '<span class="muted">Activity unavailable</span>';
+  }
+}
+
+const SW = 480, SH = 64, PAD = 6;
+
+function sparkXY(hourly) {
+  const max = Math.max(1, ...hourly);
+  return hourly.map((v, h) => [
+    PAD + h * (SW - 2 * PAD) / 23,
+    SH - PAD - v / max * (SH - 2 * PAD),
+  ]);
+}
+
+function drawSpark(hourly) {
+  const pts = sparkXY(hourly);
+  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+  const area = `${line} L${pts[23][0].toFixed(1)},${SH - PAD} L${pts[0][0].toFixed(1)},${SH - PAD} Z`;
+  // current-hour end marker with a 2px surface ring
+  const nowH = Math.min(23, new Date().getHours());
+  const [cx, cy] = pts[nowH];
+  $('spark').innerHTML =
+    `<line x1="${PAD}" y1="${SH - PAD}" x2="${SW - PAD}" y2="${SH - PAD}" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>` +
+    `<path d="${area}" fill="#f07352" fill-opacity="0.1"/>` +
+    `<path d="${line}" fill="none" stroke="#f07352" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>` +
+    `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4" fill="#f07352" stroke="#1d1d22" stroke-width="2"/>`;
+}
+
+// Hover: nearest-hour tooltip
+$('sparkWrap').addEventListener('mousemove', e => {
+  const svg = $('spark');
+  const rect = svg.getBoundingClientRect();
+  const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+  const h = Math.round(frac * 23);
+  const tip = $('sparkTip');
+  tip.style.display = 'block';
+  tip.style.left = `${(sparkXY(hourlyData)[h][0] / SW) * rect.width}px`;
+  tip.style.top = `${rect.top - $('sparkWrap').getBoundingClientRect().top + 14}px`;
+  tip.textContent = `${h}:00 — ${hourlyData[h]} event${hourlyData[h] === 1 ? '' : 's'}`;
+});
+$('sparkWrap').addEventListener('mouseleave', () => { $('sparkTip').style.display = 'none'; });
+
+/* ── Workflows ────────────────────────────────────────────── */
 
 async function loadWorkflows() {
   try {
-    const r = await fetch('/api/workflows');
-    const d = await r.json();
-    $('workflows').innerHTML = d.workflows.map(w => `
+    const d = await (await fetch('/api/workflows')).json();
+    const wfs = d.workflows || [];
+    const el = $('workflows');
+    el.innerHTML = wfs.length ? wfs.map(w => `
       <div class="wf">
-        <div>
-          <div class="wf-name">${w.name}</div>
-          <div class="wf-desc">${w.description || ''}</div>
-          <div class="wf-triggers" style="margin-top:6px">
-            ${(w.triggers||[]).map(t=>`<span class="tag">${t}</span>`).join('')}
-          </div>
+        <div style="min-width:0">
+          <div class="wf-name">${esc(w.name)}</div>
+          <div class="wf-desc">${esc(w.description || '')}</div>
+          <div class="wf-triggers">${(w.triggers || []).map(t => `<span class="tag">${esc(t)}</span>`).join('')}</div>
         </div>
-        <button class="run-btn" onclick="runWorkflow('${w.name}')">Run</button>
+        <button class="run-btn" data-wf="${esc(w.name)}">Run</button>
       </div>
-    `).join('') || '<div style="color:#555;font-size:13px">No workflows found</div>';
-  } catch(e) {}
-}
-
-async function loadRuns() {
-  try {
-    const r = await fetch('/api/runs');
-    const d = await r.json();
-    if (!d.runs || !d.runs.length) return;
-    $('runs').innerHTML = d.runs.map(run => {
-      const dt = new Date(run.started_at).toLocaleTimeString();
-      return `<tr>
-        <td>${run.workflow}</td>
-        <td>${run.trigger}</td>
-        <td><span class="status-badge ${run.status}">${run.status}</span></td>
-        <td>${dt}</td>
-        <td>${(run.steps_run||[]).length}</td>
-      </tr>`;
-    }).join('');
-  } catch(e) {}
-}
-
-async function runWorkflow(name) {
-  try {
-    await fetch(`/api/run/${name}`, {method:'POST', body:'{}'});
-    showToast(`Started: ${name}`);
-    setTimeout(loadRuns, 3000);
-  } catch(e) {
-    showToast('Failed to start workflow');
+    `).join('') : '<span class="muted">No workflows found</span>';
+    el.querySelectorAll('.run-btn').forEach(btn =>
+      btn.addEventListener('click', () => runWorkflow(btn.dataset.wf)));
+  } catch (e) {
+    $('workflows').innerHTML = '<span class="muted">Workflows unavailable</span>';
   }
 }
 
-async function loadAll() {
-  await Promise.all([loadStatus(), loadWorkflows(), loadRuns()]);
+async function runWorkflow(name) {
+  if (!confirm(`Run workflow "${name}" now?`)) return;
+  try {
+    const r = await fetch(`/api/run/${encodeURIComponent(name)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    if (!r.ok) throw new Error(r.status);
+    showToast(`Started: ${name}`);
+    setTimeout(loadRuns, 3000);
+  } catch (e) {
+    showToast(`Failed to start ${name}`);
+  }
 }
 
+/* ── Runs ─────────────────────────────────────────────────── */
+
+async function loadRuns() {
+  try {
+    const d = await (await fetch('/api/runs')).json();
+    if (!d.runs || !d.runs.length) return;
+    $('runs').innerHTML = d.runs.map(run => {
+      let when = '';
+      try { when = new Date(run.started_at).toLocaleTimeString(); } catch (e) {}
+      const st = esc(run.status || '');
+      return `<tr>
+        <td>${esc(run.workflow)}</td>
+        <td>${esc(run.trigger)}</td>
+        <td><span class="status-badge ${st}">${st}</span></td>
+        <td>${esc(when)}</td>
+        <td>${(run.steps_run || []).length}</td>
+      </tr>`;
+    }).join('');
+  } catch (e) {}
+}
+
+/* ── Boot + polling ───────────────────────────────────────── */
+
+function loadFast()  { loadStatus(); loadRuns(); }
+function loadSlow()  { loadActivity(); loadWorkflows(); }
+function loadAll()   { loadFast(); loadSlow(); }
+
+$('refreshBtn').addEventListener('click', loadAll);
 loadAll();
-setInterval(loadAll, 10000);
+setInterval(loadFast, 15000);   // status + runs
+setInterval(loadSlow, 60000);   // activity + workflows
 </script>
 </body>
 </html>

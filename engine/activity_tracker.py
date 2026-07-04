@@ -88,6 +88,19 @@ def _current_mode() -> str:
         return ""
 
 
+IGNORE_PATH = Path.home() / ".mjai" / ".activity_ignore"
+
+
+def _ignored_domains() -> set:
+    """Domains the user never wants logged (one per line, e.g. banking).
+    URLs/searches on these domains are dropped; the app itself still logs."""
+    try:
+        return {l.strip().lower() for l in IGNORE_PATH.read_text().splitlines()
+                if l.strip() and not l.startswith("#")}
+    except Exception:
+        return set()
+
+
 class ActivityTracker:
     def __init__(self):
         self._last_key = None        # (app, domain) — dedupe consecutive samples
@@ -136,6 +149,8 @@ class ActivityTracker:
                             url = await self._browser_url(app)
                             search = _extract_search(url) if url else None
                         domain = urlparse(url).netloc if url else ""
+                        if domain and domain.lower() in _ignored_domains():
+                            url, search = "", None   # keep the app, drop the where
                         key = (app, domain)
                         if key != self._last_key or search:
                             self._last_key = key
@@ -153,12 +168,19 @@ class ActivityTracker:
             await asyncio.sleep(SAMPLE)
 
 
-def summarize_day(day: Optional[str] = None) -> str:
-    """Compact plain-text stats for a day's activity — built for Claude prompts."""
+def summarize_day_data(day: Optional[str] = None) -> dict:
+    """Structured stats for a day's activity — dict form, used by the API
+    and by summarize_day() below.
+
+    Returns: {day, events, apps: [{app, seconds}], modes: [{mode, seconds}],
+              sites: [{domain, count}], searches: [str], hourly: [int]*24}
+    """
     day = day or date.today().isoformat()
+    empty = {"day": day, "events": 0, "apps": [], "modes": [],
+             "sites": [], "searches": [], "hourly": [0] * 24}
     path = ACTIVITY_DIR / f"{day}.jsonl"
     if not path.exists():
-        return f"No activity recorded for {day}."
+        return empty
 
     events = []
     for line in path.read_text().splitlines():
@@ -167,23 +189,29 @@ def summarize_day(day: Optional[str] = None) -> str:
         except Exception:
             continue
     if not events:
-        return f"No activity recorded for {day}."
+        return empty
 
     # Approximate time per app: each event owns the gap to the next event,
     # capped so long absences don't inflate a single app.
     app_secs: dict = {}
     mode_secs: dict = {}
-    hour_hits: dict = {}
+    hourly = [0] * 24
     searches = []
     domains: dict = {}
     for i, ev in enumerate(events):
-        t0 = datetime.fromisoformat(ev["ts"])
-        t1 = datetime.fromisoformat(events[i + 1]["ts"]) if i + 1 < len(events) else t0
+        try:
+            t0 = datetime.fromisoformat(ev["ts"])
+        except Exception:
+            continue
+        try:
+            t1 = datetime.fromisoformat(events[i + 1]["ts"]) if i + 1 < len(events) else t0
+        except Exception:
+            t1 = t0
         span = min((t1 - t0).total_seconds(), 600)
         app_secs[ev["app"]] = app_secs.get(ev["app"], 0) + span
         if ev.get("mode"):
             mode_secs[ev["mode"]] = mode_secs.get(ev["mode"], 0) + span
-        hour_hits[t0.hour] = hour_hits.get(t0.hour, 0) + 1
+        hourly[t0.hour] += 1
         if ev.get("search"):
             searches.append(ev["search"])
         if ev.get("url"):
@@ -191,21 +219,47 @@ def summarize_day(day: Optional[str] = None) -> str:
             if d:
                 domains[d] = domains.get(d, 0) + 1
 
+    return {
+        "day": day,
+        "events": len(events),
+        "apps": [{"app": a, "seconds": int(s)}
+                 for a, s in sorted(app_secs.items(), key=lambda kv: -kv[1])],
+        "modes": [{"mode": m, "seconds": int(s)}
+                  for m, s in sorted(mode_secs.items(), key=lambda kv: -kv[1])],
+        "sites": [{"domain": d, "count": n}
+                  for d, n in sorted(domains.items(), key=lambda kv: -kv[1])],
+        "searches": searches,
+        "hourly": hourly,
+    }
+
+
+def summarize_day(day: Optional[str] = None) -> str:
+    """Compact plain-text stats for a day's activity — built for Claude prompts."""
+    data = summarize_day_data(day)
+    day = data["day"]
+    if not data["events"]:
+        return f"No activity recorded for {day}."
+
     def fmt_secs(s):
         h, m = int(s // 3600), int(s % 3600 // 60)
         return f"{h}h{m:02d}m" if h else f"{m}m"
 
-    top_apps = sorted(app_secs.items(), key=lambda kv: -kv[1])[:10]
-    top_domains = sorted(domains.items(), key=lambda kv: -kv[1])[:8]
-    busy_hours = sorted(hour_hits.items(), key=lambda kv: -kv[1])[:5]
+    top_apps = data["apps"][:10]
+    top_domains = data["sites"][:8]
+    searches = data["searches"]
+    busy_hours = sorted(
+        ((h, n) for h, n in enumerate(data["hourly"]) if n),
+        key=lambda kv: -kv[1])[:5]
 
-    out = [f"Activity for {day} — {len(events)} context switches"]
-    out.append("Time per app: " + ", ".join(f"{a} {fmt_secs(s)}" for a, s in top_apps))
-    if mode_secs:
+    out = [f"Activity for {day} — {data['events']} context switches"]
+    out.append("Time per app: " + ", ".join(
+        f"{a['app']} {fmt_secs(a['seconds'])}" for a in top_apps))
+    if data["modes"]:
         out.append("Time per mode: " + ", ".join(
-            f"{m} {fmt_secs(s)}" for m, s in sorted(mode_secs.items(), key=lambda kv: -kv[1])))
+            f"{m['mode']} {fmt_secs(m['seconds'])}" for m in data["modes"]))
     if top_domains:
-        out.append("Top sites: " + ", ".join(f"{d} ({n}x)" for d, n in top_domains))
+        out.append("Top sites: " + ", ".join(
+            f"{s['domain']} ({s['count']}x)" for s in top_domains))
     if searches:
         out.append(f"Searches ({len(searches)}): " + " | ".join(searches[-25:]))
     out.append("Most active hours: " + ", ".join(f"{h}:00 ({n})" for h, n in busy_hours))

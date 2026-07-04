@@ -39,6 +39,7 @@ MODE_COLORS = {
     "FLOW":  (0.35, 0.85, 0.70, 1.0),   # teal — in the groove
     "REST":  (0.62, 0.62, 0.68, 1.0),   # soft gray — off the clock
     "COMMS": (0.94, 0.45, 0.32, 1.0),   # orange — people time
+    "ADMIN": (0.80, 0.55, 0.95, 1.0),   # violet — errands and inbox
     "GRIND": (0.93, 0.35, 0.45, 1.0),   # red — heads down
     "HUNT":  (0.60, 0.85, 0.40, 1.0),   # green — exploring
 }
