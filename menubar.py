@@ -184,12 +184,12 @@ class MJAIApp(rumps.App):
 
     def _prebuild_overlay(self, _):
         """Build the overlay 1s after launch while the run loop is live.
-        Flashes 'UnamOS ready' for 3s — confirms the overlay is rendering on the right screen."""
+        Built at alpha 0 (registers on all Spaces) but NOT shown — the pill
+        only appears for voice interaction."""
         self._overlay_prebuild_timer.stop()
         if self.overlay._panel is None:
             self.overlay._build()
-        self.overlay.show("UnamOS ready")
-        self._overlay_hide_at = time.time() + 3.0  # poll loop hides it after 3s
+        self._flash_title("✦ UnamOS ready", 4)
 
     # ── Notifications ─────────────────────────────────────────────────────────
 
@@ -210,9 +210,10 @@ class MJAIApp(rumps.App):
         Notification Center history. osascript's `display notification` is
         NOT used: macOS silently drops it for this app.
         """
+        # No pill here by user preference — the pill is reserved for live
+        # voice interaction (hotkey press → listening/thinking/result).
         self._flash_title(f"💬 {message}")
-        self.overlay.show(message[:160])
-        self._overlay_hide_at = time.time() + 8
+        log.info("Banner: %s", message[:120])
         try:
             rumps.notification(title, "", message[:220])
         except Exception as e:
@@ -306,11 +307,6 @@ class MJAIApp(rumps.App):
         def _switch(_):
             errors = self.daemon.trigger_mode(mode_name)
             self.title = self._mode_title()
-            self.overlay.show(
-                mode_name,
-                color=NSColor.systemGreenColor(),
-            )
-            self._overlay_hide_at = time.time() + 5
             if errors:
                 rumps.alert("UnamOS", f"{len(errors)} action(s) failed. Check ~/.mjai/action.log")
         return _switch
@@ -524,10 +520,7 @@ class MJAIApp(rumps.App):
                 os.unlink(_pending_voice)
                 if text:
                     self._state = THINKING
-                    self.overlay.show(
-                        f"UnamOS  ·  {text[:30]}",
-                        color=NSColor.systemOrangeColor(),
-                    )
+                    self._flash_title(f"🧠 {text[:40]}", 30)
                     threading.Thread(
                         target=self._call_claude, args=(text,), daemon=True
                     ).start()
@@ -849,8 +842,7 @@ class MJAIApp(rumps.App):
             wf = self._engine._workflows.get(wf_name)
             if wf:
                 self._run_workflow_async(wf, "menu")
-                self.overlay.show(f"Running  ·  {wf_name}")
-                self._overlay_hide_at = time.time() + 60
+                self._flash_title(f"⚙️ {wf_name}…", 60)
         return _trigger
 
     # ── App enforcer ──────────────────────────────────────────────────────────
@@ -921,11 +913,7 @@ class MJAIApp(rumps.App):
             active = r.stdout.strip().lower()
             if any(m in active for m in meeting_apps):
                 if self.daemon.current_mode not in ("COMMS", "FLOW"):
-                    self.overlay.show(
-                        f"Meeting detected — switch to COMMS?",
-                        color=NSColor.systemYellowColor(),
-                    )
-                    self._overlay_hide_at = time.time() + 8
+                    self._banner("Meeting detected — switch to COMMS?")
         except Exception:
             pass
 
@@ -935,8 +923,7 @@ class MJAIApp(rumps.App):
         """Reload ~/.mjai/config.yaml without restarting."""
         try:
             self.daemon.reload_config()
-            self.overlay.show("Config reloaded", color=NSColor.systemGreenColor())
-            self._overlay_hide_at = time.time() + 3.0
+            self._flash_title("✅ Config reloaded", 4)
             log.info("Config reloaded from menu")
         except Exception as e:
             log.warning("Config reload failed: %s", e)
