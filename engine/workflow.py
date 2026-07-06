@@ -84,22 +84,44 @@ class WorkflowEngine:
         ]
 
     def find_by_voice(self, transcript: str) -> Optional[dict]:
-        """Find a workflow whose voice trigger phrase matches the transcript."""
-        tl = transcript.lower()
+        """Find a workflow whose voice trigger phrase matches the transcript.
+
+        Word-boundary matching (no 'i'-in-'mike' false hits), weighted by
+        word length so content words dominate ('search' outweighs 'did'/'i').
+        Near-misses below threshold fall through to the open-ended engine,
+        which knows the workflow catalog and can still route them.
+        """
+        import re as _re
+        t_words = set(_re.findall(r"[a-z']+", transcript.lower()))
         best = None
-        best_score = 0
+        best_score = 0.0
         for wf in self._workflows.values():
             for trigger in wf.get("triggers", []):
                 if trigger.get("type") != "voice":
                     continue
                 phrase = trigger.get("phrase", "").lower()
-                # Score: fraction of phrase words present in transcript
-                words = phrase.split()
-                score = sum(1 for w in words if w in tl) / max(len(words), 1)
+                words = _re.findall(r"[a-z']+", phrase)
+                if not words:
+                    continue
+                total = sum(len(w) for w in words)
+                hit = sum(len(w) for w in words if w in t_words)
+                score = hit / total
                 if score > best_score and score >= 0.6:
                     best_score = score
                     best = wf
         return best
+
+    def voice_catalog(self) -> str:
+        """Compact 'name: phrases — description' list for the open-ended
+        voice engine, so mangled transcripts can still route to workflows."""
+        lines = []
+        for wf in self._workflows.values():
+            phrases = [t.get("phrase", "") for t in wf.get("triggers", [])
+                       if t.get("type") == "voice"]
+            if phrases:
+                desc = (wf.get("description") or "")[:60]
+                lines.append(f"{wf.get('name')}: {', '.join(phrases[:3])} — {desc}")
+        return "\n".join(lines)
 
     def get_cron_workflows(self) -> list[tuple[str, dict]]:
         """Return (schedule, workflow) pairs for all cron-triggered workflows."""

@@ -31,6 +31,9 @@ class Daemon:
         self.current_mode: Optional[str] = None
         self._lock = threading.Lock()
         self._observer: Optional[Observer] = None
+        # Set by menubar before each voice call: compact list of workflows +
+        # their trigger phrases, so Claude can route mangled transcripts.
+        self.workflow_catalog: str = ""
         self.load_state()
 
     # ── Action runner ─────────────────────────────────────────────────────────
@@ -335,11 +338,21 @@ class Daemon:
                      "follow-ups like 'that', 'it', 'again', 'and also') ---\n"
                      + "\n".join(lines) + "\n")
 
+        catalog = ""
+        if self.workflow_catalog:
+            catalog = f"""
+--- WORKFLOWS YOU CAN RUN ---
+The transcript comes from speech-to-text and may be garbled. If the request
+clearly maps to one of these workflows (match by meaning, not exact words),
+respond with the single action {{"type": "run_workflow", "name": "<name>"}}:
+{self.workflow_catalog}
+"""
+
         prompt = f"""{self.config.claude_system_prompt}
 
 --- USER CONTEXT ---
 {context}
-{convo}
+{convo}{catalog}
 --- AVAILABLE MODES ---
 {modes_desc}
 

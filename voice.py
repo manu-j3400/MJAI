@@ -12,9 +12,10 @@ CHANNELS = 1
 
 log = logging.getLogger(__name__)
 
-# Load once at import time. "base.en" over "tiny": tiny mis-heard real
-# commands into word salad; base.en is still CPU-fast and English-tuned.
-_model = whisper.load_model("base.en")
+# Load once at import time. Upgraded tiny → base.en → small.en as real-world
+# commands kept getting mangled ("what did I just search" → "we're going to
+# search"). small.en: ~11s load at boot, ~0.6s per utterance — worth it.
+_model = whisper.load_model("small.en")
 log.info("Whisper model loaded.")
 
 

@@ -23,7 +23,7 @@ _KEY_MAP: dict[str, Key] = {
 
 _ALIASES = {
     Key.cmd_l: Key.cmd, Key.cmd_r: Key.cmd,
-    Key.ctrl_l: Key.ctrl, Key.ctrl_r: Key.ctrl,
+Key.ctrl_l: Key.ctrl, Key.ctrl_r: Key.ctrl,
     Key.shift_l: Key.shift, Key.shift_r: Key.shift,
     Key.alt_l: Key.alt, Key.alt_r: Key.alt,
 }

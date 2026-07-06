@@ -609,7 +609,12 @@ class MJAIApp(rumps.App):
                 self.daemon.remember_exchange(intent, f"ran workflow {workflow.get('name')}")
                 return
 
-            # Open-ended action engine
+            # Open-ended action engine — give it the workflow catalog so
+            # mangled transcripts can still route to the right workflow
+            try:
+                self.daemon.workflow_catalog = self._engine.voice_catalog()
+            except Exception:
+                pass
             result = self.daemon.process_voice(intent)
             self._result_queue.put(("voice_result", result))
         except Exception as e:
