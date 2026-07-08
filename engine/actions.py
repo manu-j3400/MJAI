@@ -226,12 +226,31 @@ async def _set_mode(step: dict, ctx: dict) -> dict:
 
 async def _open_app(step: dict, ctx: dict) -> dict:
     app = _render(step.get("app", step.get("args", [""])[0] if step.get("args") else ""), ctx)
+    force_new = bool(step.get("new") or step.get("force_new"))
+
+    if not force_new:
+        # If the app is already running, just activate it (bring existing
+        # windows forward) instead of launching — no duplicate windows.
+        check = await asyncio.create_subprocess_exec(
+            "osascript", "-e", f'application "{app}" is running',
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await check.communicate()
+        if out.decode().strip() == "true":
+            proc = await asyncio.create_subprocess_exec(
+                "osascript", "-e", f'tell application "{app}" to activate',
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.wait()
+            return {"opened": app, "activated": True}
+
+    cmd = ["open", "-na", app] if force_new else ["open", "-a", app]
     proc = await asyncio.create_subprocess_exec(
-        "open", "-a", app,
+        *cmd,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
     )
     await proc.wait()
-    return {"opened": app}
+    return {"opened": app, "new_window": force_new}
 
 
 async def _set_volume(step: dict, ctx: dict) -> dict:

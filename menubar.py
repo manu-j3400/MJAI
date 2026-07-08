@@ -668,10 +668,19 @@ class MJAIApp(rumps.App):
 
             elif atype == "open_app":
                 app = act.get("app", "")
-                threading.Thread(
-                    target=lambda a=app: __import__("subprocess").run(["open", "-a", a]),
-                    daemon=True
-                ).start()
+                force_new = bool(act.get("new") or act.get("force_new"))
+                def _open(a=app, n=force_new):
+                    import subprocess
+                    if not n:
+                        r = subprocess.run(
+                            ["osascript", "-e", f'application "{a}" is running'],
+                            capture_output=True, text=True)
+                        if r.stdout.strip() == "true":
+                            subprocess.run(["osascript", "-e",
+                                            f'tell application "{a}" to activate'])
+                            return
+                    subprocess.run(["open", "-na" if n else "-a", a])
+                threading.Thread(target=_open, daemon=True).start()
 
             elif atype == "open_url":
                 url = act.get("url", "")
