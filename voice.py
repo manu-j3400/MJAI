@@ -22,20 +22,27 @@ log.info("Whisper model loaded.")
 def record(
     stop_event: threading.Event,
     max_seconds: float = 30.0,
-    silence_after: float = 2.0,
-    no_speech_timeout: float = 6.0,
+    silence_after: float = 2.5,
+    no_speech_timeout: float = 7.0,
 ) -> np.ndarray:
     """Record from mic until stop_event is set, or speech ends naturally.
 
-    Auto-stop rules (for tap-to-talk):
-      - once speech is heard, stop after `silence_after` seconds of quiet
-      - if no speech at all within `no_speech_timeout`, give up
+    Auto-stop rules (for tap-to-talk), tuned so a stray click or the beat
+    before you start talking never cuts you off:
+      - "speech heard" requires MIN_SPEECH seconds of CUMULATIVE loud audio,
+        not a single chunk — a transient blip can't arm the stop
+      - only after real speech, `silence_after` seconds of quiet ends it
+      - a START_GRACE window at the top never auto-stops (you're inhaling)
+      - if no real speech within `no_speech_timeout`, give up
       - hard cap at `max_seconds`
     Hold-to-talk still works: releasing the hotkey sets stop_event.
     """
+    MIN_SPEECH  = 0.5         # cumulative loud audio before we trust "speech"
+    START_GRACE = 1.5         # never stop in the first moment (drawing breath)
+    speech_rms  = 450.0       # int16 RMS above this counts as speech
+
     chunks = []
-    speech_rms = 300.0        # int16 RMS above this counts as speech
-    heard_speech = False
+    speech_dur = 0.0          # cumulative seconds above threshold
     silent_for = 0.0
     total = 0.0
     chunk_dur = 512 / SAMPLE_RATE
@@ -48,16 +55,20 @@ def record(
 
                 rms = float(np.sqrt(np.mean(data.astype(np.float32) ** 2)))
                 if rms >= speech_rms:
-                    heard_speech = True
+                    speech_dur += chunk_dur
                     silent_for = 0.0
                 else:
                     silent_for += chunk_dur
 
+                heard_speech = speech_dur >= MIN_SPEECH
+
+                if total < START_GRACE:
+                    continue
                 if heard_speech and silent_for >= silence_after:
-                    log.info("Recording auto-stopped after %.1fs (speech ended)", total)
+                    log.info("Recording auto-stopped after %.1fs (%.1fs speech)", total, speech_dur)
                     break
                 if not heard_speech and total >= no_speech_timeout:
-                    log.info("Recording auto-stopped: no speech within %.0fs", no_speech_timeout)
+                    log.info("Recording auto-stopped: no sustained speech within %.0fs", no_speech_timeout)
                     break
                 if total >= max_seconds:
                     log.info("Recording auto-stopped at %.0fs cap", max_seconds)

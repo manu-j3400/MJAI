@@ -397,17 +397,30 @@ class MJAIApp(rumps.App):
                 self._apply(mode, rationale)
 
             elif kind == "workflow_running":
-                _, wf_name = item
+                _, wf_name, trig = item
                 self._flash_title(f"⚙️ {wf_name}…", 60)
-                self.overlay.update(f"Running  ·  {wf_name}")
-                self._overlay_hide_at = time.time() + 60  # keep showing while running
+                # Keep the pill up (with a working spinner-ish text) only for
+                # voice — the user is waiting on an answer. Menu/cron runs stay
+                # silent on the pill.
+                if trig == "voice":
+                    self.overlay.update(f"⚙  working…  ·  {wf_name}")
+                    self._overlay_hide_at = time.time() + 90
                 self._state = IDLE
 
             elif kind == "workflow_done":
-                _, msg = item
-                self._banner(msg)
-                self.overlay.hide()
-                self._overlay_hide_at = None
+                _, trig, status, answer, wf_name = item
+                if trig == "voice" and answer:
+                    # The answer to a spoken question belongs on the pill.
+                    self.overlay.show_response(answer)
+                    self._overlay_hide_at = time.time() + self._read_time(answer)
+                    self._flash_title(f"✅ {wf_name}", 5)
+                elif trig == "voice":
+                    self.overlay.show_response(f"{wf_name} — done ({status})")
+                    self._overlay_hide_at = time.time() + 6
+                else:
+                    self._banner(f"DONE  —  {wf_name} ({status})")
+                    self.overlay.hide()
+                    self._overlay_hide_at = None
 
             elif kind == "voice_result":
                 _, result = item
@@ -545,11 +558,23 @@ class MJAIApp(rumps.App):
 
     def _run_workflow_async(self, workflow: dict, trigger: str, extra_ctx: dict = None):
         """Submit a workflow to the async event loop from any thread."""
+        wf_name = workflow.get("name", "?")
         async def _exec():
             run = await self._engine.execute(workflow, trigger, extra_ctx)
-            msg = f"DONE  —  {workflow.get('name', '?')} ({run.status})"
-            self._result_queue.put(("workflow_done", msg))
+            answer = ""
+            try:
+                answer = run.answer_text()
+            except Exception:
+                pass
+            self._result_queue.put(
+                ("workflow_done", trigger, run.status, answer, wf_name))
         asyncio.run_coroutine_threadsafe(_exec(), self._async_loop)
+
+    def _read_time(self, text: str) -> float:
+        """How long to leave an answer on the pill — scaled to reading length,
+        clamped to a sane range."""
+        words = max(1, len(text.split()))
+        return float(min(max(8, words * 0.5), 30))
 
     # ── Background workers ────────────────────────────────────────────────────
 
@@ -605,7 +630,7 @@ class MJAIApp(rumps.App):
             workflow = self._engine.find_by_voice(intent)
             if workflow:
                 self._run_workflow_async(workflow, trigger="voice", extra_ctx={"voice_input": intent})
-                self._result_queue.put(("workflow_running", workflow.get("name", "workflow")))
+                self._result_queue.put(("workflow_running", workflow.get("name", "workflow"), "voice"))
                 self.daemon.remember_exchange(intent, f"ran workflow {workflow.get('name')}")
                 return
 
@@ -697,11 +722,11 @@ class MJAIApp(rumps.App):
             elif atype == "answer":
                 response = act.get("text", response)
 
-        color = NSColor.systemGreenColor() if mode_set else NSColor.systemCyanColor()
-        label = response or (f"{mode_set} mode" if mode_set else "done")
+        label = response or (f"{mode_set} mode set" if mode_set else "Done.")
         self._flash_title(f"✅ {label[:60]}", 8)
-        self.overlay.update(label[:60], color=color)
-        self._overlay_hide_at = time.time() + (6 if mode_set else 4)
+        # The spoken answer shows on the pill — expandable so full replies fit.
+        self.overlay.show_response(label)
+        self._overlay_hide_at = time.time() + self._read_time(label)
         self._state = IDLE
 
     def _send_imessage(self, to: str, message: str):

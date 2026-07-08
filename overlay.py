@@ -8,8 +8,10 @@ never watched — the original "overlay doesn't work" bug.
 import logging
 from AppKit import (
     NSEvent, NSPanel, NSTextField, NSColor, NSFont, NSBox,
-    NSMakeRect, NSMakePoint, NSBackingStoreBuffered, NSTextAlignmentCenter,
-    NSTextAlignmentLeft,
+    NSMakeRect, NSMakePoint, NSMakeSize, NSBackingStoreBuffered,
+    NSTextAlignmentCenter, NSTextAlignmentLeft, NSLineBreakByWordWrapping,
+    NSFontAttributeName, NSStringDrawingUsesLineFragmentOrigin,
+    NSStringDrawingUsesFontLeading,
     NSScreen,
     NSWindowCollectionBehaviorCanJoinAllSpaces,
     NSWindowCollectionBehaviorStationary,
@@ -17,6 +19,7 @@ from AppKit import (
     NSWindowCollectionBehaviorFullScreenAuxiliary,
     NSWindowStyleMaskNonactivatingPanel,
 )
+from Foundation import NSString
 
 _W      = 680
 _H      = 72
@@ -255,15 +258,35 @@ class Overlay:
             NSColor.colorWithCalibratedRed_green_blue_alpha_(r, g, b, 1.0)
         )
 
+    def _apply_compact_layout(self):
+        """Single-line pill (listening/thinking/short states)."""
+        x, y = self._origin()
+        self._panel.setFrame_display_(NSMakeRect(x, y, _W, _H), True)
+        self._box.setFrame_(NSMakeRect(0, 0, _W, _H))
+        self._accent.setFrame_(NSMakeRect(26, 17, 32, _H - 34))
+        self._label.cell().setWraps_(False)
+        self._label.setAlignment_(NSTextAlignmentLeft)
+        self._label.setFrame_(NSMakeRect(66, 17, _W - 190, _H - 34))
+        self._layout_chip()   # chip back on the right
+
+    def _measure_height(self, text: str, width: float, font) -> float:
+        try:
+            ns = NSString.stringWithString_(text)
+            rect = ns.boundingRectWithSize_options_attributes_(
+                NSMakeSize(width, 1600),
+                NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading,
+                {NSFontAttributeName: font},
+            )
+            return float(rect.size.height)
+        except Exception:
+            return 20.0 * (1 + len(text) // 60)
+
     def show(self, text: str, color=None):
         if self._panel is None:
             self._build()
-        # Follow the user: reposition to the active screen on every show,
-        # so the pill appears where they're looking even after moving
-        # between the ultrawide and the built-in display.
+        # Follow the user + reset to single-line geometry on every show.
         try:
-            x, y = self._origin()
-            self._panel.setFrameOrigin_(NSMakePoint(x, y))
+            self._apply_compact_layout()
         except Exception:
             pass
         self._label.setStringValue_(text)
@@ -280,6 +303,36 @@ class Overlay:
             text, self._panel.isVisible(), self._panel.isOnActiveSpace(),
             f.origin.x, f.origin.y,
         )
+
+    def show_response(self, text: str, color=None):
+        """Expandable multi-line pill for an answer to a spoken question —
+        grows vertically to fit (capped), left-aligned, no mode chip."""
+        if self._panel is None:
+            self._build()
+        text = (text or "").strip()
+        inner_w = _W - 92     # left indent (past ✦) + right padding
+        pad_v = 30
+        h = self._measure_height(text, inner_w, self._label.font())
+        pill_h = int(min(max(h + pad_v, _H), 320))   # clamp 72..320px
+        x, y = self._origin()
+        self._panel.setFrame_display_(NSMakeRect(x, y, _W, pill_h), True)
+        self._box.setFrame_(NSMakeRect(0, 0, _W, pill_h))
+        # Accent pinned top-left; chip hidden in answer mode
+        self._accent.setFrame_(NSMakeRect(26, pill_h - 40, 32, 26))
+        self._chip_label.setStringValue_("")
+        self._chip_box.setFillColor_(NSColor.clearColor())
+        # Multi-line wrapped label filling the body
+        self._label.cell().setWraps_(True)
+        self._label.cell().setLineBreakMode_(NSLineBreakByWordWrapping)
+        self._label.setAlignment_(NSTextAlignmentLeft)
+        self._label.setFrame_(NSMakeRect(66, 15, inner_w, pill_h - pad_v))
+        self._label.setStringValue_(text)
+        self._accent.setTextColor_(
+            color or NSColor.colorWithCalibratedRed_green_blue_alpha_(*self._mode_color())
+        )
+        self._panel.setAlphaValue_(1.0)
+        self._panel.orderFrontRegardless()
+        log.info("Overlay response (%dpx): %s", pill_h, text[:60])
 
     def update(self, text: str, color=None):
         if self._panel is None:

@@ -46,6 +46,23 @@ class WorkflowRun:
             "error": self.error,
         }
 
+    def answer_text(self) -> str:
+        """The human-facing result of the run, for showing back to the user:
+        the last notify/speak message, else the last claude output."""
+        notify = speak = claude = ""
+        for s in self.steps_run:
+            out = s.get("output", {}) or {}
+            if "notified" in out:
+                notify = str(out["notified"])
+            if "spoken" in out:
+                speak = str(out["spoken"])
+            act = s.get("action")
+            if act in ("claude", "ollama"):
+                for v in out.values():
+                    if isinstance(v, str) and v.strip():
+                        claude = v
+        return (notify or speak or claude or "").strip()
+
 
 class WorkflowEngine:
     def __init__(self, db=None):
