@@ -78,6 +78,12 @@ async def run_action(step: dict, ctx: dict) -> dict:
             return await _read_imessages(step, ctx)
         elif action_type == "activity_summary":
             return await _activity_summary(step, ctx)
+        elif action_type == "build_profile_corpus":
+            return await _build_profile_corpus(step, ctx)
+        elif action_type == "load_profile":
+            return await _load_profile(step, ctx)
+        elif action_type == "save_profile":
+            return await _save_profile(step, ctx)
         else:
             log.warning("Unknown action type: %s", action_type)
             return {"error": f"unknown action: {action_type}"}
@@ -142,6 +148,40 @@ async def _activity_summary(step: dict, ctx: dict) -> dict:
     return {output_key: text}
 
 
+async def _build_profile_corpus(step: dict, ctx: dict) -> dict:
+    """Scan local Claude history → digest of the user's prose/arxiv/projects.
+    Also flags whether the corpus changed since the last profile build."""
+    from engine import profile_builder as pb
+    loop = asyncio.get_event_loop()
+    corpus = await loop.run_in_executor(None, pb.gather_corpus)
+    digest = pb.corpus_digest(corpus)
+    stale = pb.is_stale(corpus)
+    # Stash the corpus hash so save_profile can mark it fresh
+    ctx["_profile_corpus"] = corpus
+    key = step.get("output_key", step.get("id", "corpus"))
+    log.info("profile corpus: %d msgs, %d arxiv, stale=%s",
+             len(corpus["messages"]), len(corpus["arxiv"]), stale)
+    return {key: digest, f"{key}_stale": "yes" if stale else "no"}
+
+
+async def _load_profile(step: dict, ctx: dict) -> dict:
+    from engine import profile_builder as pb
+    key = step.get("output_key", step.get("id", "profile"))
+    text = pb.load_profile() or "No profile built yet."
+    return {key: text}
+
+
+async def _save_profile(step: dict, ctx: dict) -> dict:
+    from engine import profile_builder as pb
+    text = _render(str(step.get("text", "")), ctx).strip()
+    corpus = ctx.get("_profile_corpus")
+    if text and corpus:
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, pb.save_profile, text, corpus)
+        return {"profile_saved": True}
+    return {"profile_saved": False}
+
+
 async def _http(step: dict, ctx: dict) -> dict:
     url = _render(step.get("url", ""), ctx)
     method = step.get("method", "GET").upper()
@@ -195,21 +235,38 @@ async def _claude(step: dict, ctx: dict) -> dict:
         ["which", "claude"], capture_output=True, text=True
     ).stdout.strip() or "/Users/manujawahar/.local/bin/claude"
 
+    # Match the env the working background calls use: disable desktop and clear
+    # CLAUDECODE so the CLI never thinks it's nested and refuses to launch.
+    env = dict(os.environ)
+    env["CLAUDE_DISABLE_DESKTOP"] = "1"
+    env.pop("CLAUDECODE", None)
+
+    # Heavy workflows (brainstorm, research) send big prompts and Opus can take
+    # 60-120s to answer — the old 60s cap timed them out mid-generation.
+    timeout = float(step.get("timeout", 180))
+
     proc = await asyncio.create_subprocess_exec(
         claude_bin, "-p", prompt,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
         cwd="/tmp",
+        env=env,
     )
-    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        log.error("claude action timed out after %.0fs", timeout)
+        raise RuntimeError(f"claude timed out after {int(timeout)}s")
     text = stdout.decode().strip()
-    # Auth/CLI failures must fail the step loudly — otherwise error strings
-    # get stored in memory as if they were results (seen with
-    # "Not logged in · Please run /login" persisted by paper_pulse).
     lowered = text.lower()
     if not text or "not logged in" in lowered or "please run /login" in lowered:
-        log.error("claude action failed: %r", text[:120] or "(empty output)")
-        raise RuntimeError(f"claude CLI failed: {text[:120] or 'empty output'}")
+        err = stderr.decode().strip()[:160] if stderr else ""
+        log.error("claude action failed: out=%r err=%r", text[:120] or "(empty)", err)
+        raise RuntimeError(f"claude CLI failed: {text[:120] or err or 'empty output'}")
     output_key = step.get("output_key", step.get("id", "claude_response"))
     log.info("claude → %s...", text[:60])
     return {output_key: text}
@@ -295,7 +352,12 @@ async def _memory_get(step: dict, ctx: dict) -> dict:
 async def _memory_append(step: dict, ctx: dict) -> dict:
     from engine.memory import get_store
     key = _render(step.get("key", ""), ctx)
-    value = _render(str(step.get("value", "")), ctx)
+    value = _render(str(step.get("value", "")), ctx).strip()
+    # Never store empty/blank entries — an empty extraction (e.g. a "none"
+    # pattern day) would otherwise pollute the list with "" items.
+    if not value:
+        log.info("memory_append: skipped empty value for %s", key)
+        return {f"memory.{key}_appended": ""}
     max_len = int(step.get("max_len", 100))
     await get_store().append(key, value, max_len)
     return {f"memory.{key}_appended": value}

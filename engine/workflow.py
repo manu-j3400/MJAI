@@ -241,6 +241,12 @@ class WorkflowEngine:
             "elapsed_s": round(elapsed, 2),
         })
         log.info("  step %s → %s (%.1fs)", step_id, list(output.keys()), elapsed)
+        # Abort the run if an action failed — otherwise its unset output_key
+        # cascades as a literal "{{var}}" into every downstream step (a failed
+        # Claude call was saving the raw template to disk). Steps can opt out
+        # with continue_on_error: true.
+        if isinstance(output, dict) and "error" in output and not step.get("continue_on_error"):
+            raise RuntimeError(f"step '{step_id}' failed: {str(output['error'])[:160]}")
 
     def _eval_condition(self, condition: str, ctx: dict) -> bool:
         """Evaluate a simple condition string against context."""

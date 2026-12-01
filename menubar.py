@@ -45,7 +45,7 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
 from daemon import Daemon
 from hotkey import start_listener
-from overlay import Overlay
+from overlay import Overlay, Reader
 from voice import record, transcribe
 from engine.workflow import WorkflowEngine
 from engine.server import (
@@ -139,6 +139,7 @@ class MJAIApp(rumps.App):
         self._dashboard = None
 
         self.overlay = Overlay()
+        self.reader = Reader()
         self.daemon.start_watcher()
 
         # Keep reference so GC doesn't collect the HotkeyListener and drop its monitors
@@ -323,6 +324,8 @@ class MJAIApp(rumps.App):
                     self._state = LISTENING
                     self._listen_started = time.time()
                     self._rec_stop.clear()
+                    # A new question dismisses any lingering reader window.
+                    self.reader.hide()
                     self._flash_title("🎤 listening…", 30)
                     self.overlay.show(
                         "UnamOS  ·  listening",
@@ -404,15 +407,27 @@ class MJAIApp(rumps.App):
                 # silent on the pill.
                 if trig == "voice":
                     self.overlay.update(f"⚙  working…  ·  {wf_name}")
-                    self._overlay_hide_at = time.time() + 90
+                    self._overlay_hide_at = time.time() + 210
                 self._state = IDLE
 
             elif kind == "workflow_done":
-                _, trig, status, answer, wf_name = item
-                if trig == "voice" and answer:
-                    # The answer to a spoken question belongs on the pill.
-                    self.overlay.show_response(answer)
-                    self._overlay_hide_at = time.time() + self._read_time(answer)
+                _, trig, status, answer, wf_name, error = item
+                if trig == "voice" and status == "failed":
+                    # Tell the user WHY nothing came back (usually Opus is
+                    # rate-limited), not a stale intro message.
+                    e = (error or "").lower()
+                    if not error or "timeout" in e or "empty" in e or "rate" in e or "limit" in e:
+                        msg = ("Couldn't finish — the AI model looks rate-limited "
+                               "or slow. Try again in a bit.")
+                    else:
+                        msg = f"{self._pretty_wf(wf_name)} failed: {error[:120]}"
+                    self.overlay.show_response(msg, title=self._pretty_wf(wf_name))
+                    self._overlay_hide_at = time.time() + 9
+                    self._flash_title(f"⚠️ {wf_name} failed", 6)
+                elif trig == "voice" and answer:
+                    # The answer to a spoken question: pill if short, scrollable
+                    # Reader window if it's a long result (brainstorm, research).
+                    self._present_answer(answer, title=self._pretty_wf(wf_name))
                     self._flash_title(f"✅ {wf_name}", 5)
                 elif trig == "voice":
                     self.overlay.show_response(f"{wf_name} — done ({status})")
@@ -562,12 +577,16 @@ class MJAIApp(rumps.App):
         async def _exec():
             run = await self._engine.execute(workflow, trigger, extra_ctx)
             answer = ""
-            try:
-                answer = run.answer_text()
-            except Exception:
-                pass
+            # Only surface an answer on success — a failed run's last notify
+            # is usually a stale "working…" intro, not a real result.
+            if run.status != "failed":
+                try:
+                    answer = run.answer_text()
+                except Exception:
+                    pass
             self._result_queue.put(
-                ("workflow_done", trigger, run.status, answer, wf_name))
+                ("workflow_done", trigger, run.status, answer, wf_name,
+                 getattr(run, "error", "") or ""))
         asyncio.run_coroutine_threadsafe(_exec(), self._async_loop)
 
     def _read_time(self, text: str) -> float:
@@ -575,6 +594,24 @@ class MJAIApp(rumps.App):
         clamped to a sane range."""
         words = max(1, len(text.split()))
         return float(min(max(8, words * 0.5), 30))
+
+    def _pretty_wf(self, name: str) -> str:
+        """search_memory → 'Search Memory' for the reader/pill title."""
+        return "UnamOS · " + name.replace("_", " ").title()
+
+    def _present_answer(self, text: str, title: str = "UnamOS"):
+        """Route a voice/workflow answer to the right surface: short → pill,
+        long (won't fit / needs scrolling) → the scrollable Reader window."""
+        text = (text or "").strip()
+        long_form = len(text) > 240 or text.count("\n") >= 4
+        if long_form:
+            self.reader.show(text, title=title)
+            # A pill pointer so it's clear where the answer went.
+            self.overlay.show(f"{title}  ·  full result opened  →  (also copied)")
+            self._overlay_hide_at = time.time() + 6
+        else:
+            self.overlay.show_response(text)
+            self._overlay_hide_at = time.time() + self._read_time(text)
 
     # ── Background workers ────────────────────────────────────────────────────
 
@@ -733,9 +770,8 @@ class MJAIApp(rumps.App):
 
         label = response or (f"{mode_set} mode set" if mode_set else "Done.")
         self._flash_title(f"✅ {label[:60]}", 8)
-        # The spoken answer shows on the pill — expandable so full replies fit.
-        self.overlay.show_response(label)
-        self._overlay_hide_at = time.time() + self._read_time(label)
+        # Short reply → pill; long reply → scrollable Reader window.
+        self._present_answer(label, title="UnamOS")
         self._state = IDLE
 
     def _send_imessage(self, to: str, message: str):

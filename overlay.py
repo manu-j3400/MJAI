@@ -6,20 +6,27 @@ pinning to the built-in panel meant the pill rendered on a screen the user
 never watched — the original "overlay doesn't work" bug.
 """
 import logging
+import re
+import objc
 from AppKit import (
     NSEvent, NSPanel, NSTextField, NSColor, NSFont, NSBox,
     NSMakeRect, NSMakePoint, NSMakeSize, NSBackingStoreBuffered,
     NSTextAlignmentCenter, NSTextAlignmentLeft, NSLineBreakByWordWrapping,
-    NSFontAttributeName, NSStringDrawingUsesLineFragmentOrigin,
+    NSFontAttributeName, NSForegroundColorAttributeName,
+    NSStringDrawingUsesLineFragmentOrigin,
     NSStringDrawingUsesFontLeading,
-    NSScreen,
+    NSScreen, NSScrollView, NSTextView, NSButton, NSBezelStyleShadowlessSquare,
+    NSPasteboard, NSPasteboardTypeString,
     NSWindowCollectionBehaviorCanJoinAllSpaces,
     NSWindowCollectionBehaviorStationary,
     NSWindowCollectionBehaviorIgnoresCycle,
     NSWindowCollectionBehaviorFullScreenAuxiliary,
     NSWindowStyleMaskNonactivatingPanel,
 )
-from Foundation import NSString
+from Foundation import (
+    NSString, NSObject, NSMakeRange,
+    NSAttributedString, NSMutableAttributedString,
+)
 
 _W      = 680
 _H      = 72
@@ -351,3 +358,197 @@ class Overlay:
         # so it won't show on other Spaces after a desktop switch.
         self._panel.setAlphaValue_(0.0)
         log.info("Overlay hidden.")
+
+
+# ── Reader: scrollable window for long-form answers ─────────────────────────
+
+_READER_BG     = (0.10, 0.10, 0.12, 0.98)
+_READER_BORDER = (1.0, 1.0, 1.0, 0.10)
+
+
+class _ReaderCtl(NSObject):
+    """ObjC target for the reader's close button."""
+    def initWithHide_(self, fn):
+        self = objc.super(_ReaderCtl, self).init()
+        if self is None:
+            return None
+        self._fn = fn
+        return self
+
+    def close_(self, sender):
+        try:
+            self._fn()
+        except Exception:
+            pass
+
+
+class Reader:
+    """A dark, scrollable window for long results (brainstorm, research,
+    summaries) that don't fit the pill. Composites via NonactivatingPanel,
+    scroll wheel to read, ✕ to close; the text is also copied to the clipboard.
+    """
+    def __init__(self):
+        self._panel = None
+        self._tv = None
+        self._accent = None
+        self._ctl = None
+
+    def _screen(self):
+        try:
+            p = NSEvent.mouseLocation()
+            for s in NSScreen.screens():
+                f = s.frame()
+                if (f.origin.x <= p.x <= f.origin.x + f.size.width and
+                        f.origin.y <= p.y <= f.origin.y + f.size.height):
+                    return s
+        except Exception:
+            pass
+        s = NSScreen.mainScreen()
+        return s if s is not None else NSScreen.screens()[0]
+
+    def _build(self, W, H, x, y):
+        panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(x, y, W, H), NSWindowStyleMaskNonactivatingPanel,
+            NSBackingStoreBuffered, False)
+        panel.setLevel_(1500)
+        panel.setOpaque_(False)
+        panel.setBackgroundColor_(NSColor.clearColor())
+        panel.setHasShadow_(True)
+        panel.setCollectionBehavior_(
+            NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary)
+        cv = panel.contentView()
+
+        box = NSBox.alloc().initWithFrame_(NSMakeRect(0, 0, W, H))
+        box.setBoxType_(4)
+        box.setBorderWidth_(1.0)
+        box.setBorderColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(*_READER_BORDER))
+        box.setFillColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(*_READER_BG))
+        box.setCornerRadius_(18.0)
+        cv.addSubview_(box)
+        self._box = box
+
+        accent = NSTextField.alloc().initWithFrame_(NSMakeRect(24, H - 46, W - 90, 26))
+        accent.setEditable_(False); accent.setBordered_(False)
+        accent.setDrawsBackground_(False); accent.setSelectable_(False)
+        accent.setTextColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT))
+        try:
+            accent.setFont_(NSFont.systemFontOfSize_weight_(15, 0.4))
+        except Exception:
+            accent.setFont_(NSFont.systemFontOfSize_(15))
+        cv.addSubview_(accent)
+        self._accent = accent
+
+        self._ctl = _ReaderCtl.alloc().initWithHide_(self.hide)
+        btn = NSButton.alloc().initWithFrame_(NSMakeRect(W - 42, H - 46, 26, 26))
+        btn.setTitle_("✕")
+        btn.setBezelStyle_(NSBezelStyleShadowlessSquare)
+        btn.setBordered_(False)
+        btn.setTarget_(self._ctl)
+        btn.setAction_("close:")
+        cv.addSubview_(btn)
+        self._btn = btn
+
+        scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(16, 16, W - 32, H - 62))
+        scroll.setHasVerticalScroller_(True)
+        scroll.setDrawsBackground_(False)
+        scroll.setBorderType_(0)
+        tv = NSTextView.alloc().initWithFrame_(NSMakeRect(0, 0, W - 48, H - 62))
+        tv.setEditable_(False)
+        tv.setDrawsBackground_(False)
+        tv.setSelectable_(True)
+        tv.setTextColor_(NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT))
+        tv.setFont_(NSFont.systemFontOfSize_(15))
+        tv.textContainer().setWidthTracksTextView_(True)
+        tv.setVerticallyResizable_(True)
+        tv.setHorizontallyResizable_(False)
+        tv.setTextContainerInset_(NSMakeSize(6, 8))
+        scroll.setDocumentView_(tv)
+        cv.addSubview_(scroll)
+        self._scroll = scroll
+        self._tv = tv
+        self._panel = panel
+
+    def _md_attributed(self, text: str):
+        """Render lightweight markdown (## headers, **bold**, • bullets) into a
+        styled NSAttributedString so the reader shows formatting, not raw
+        asterisks. We control the content, so a small parser beats a full lib."""
+        base = 15.0
+        body = NSFont.systemFontOfSize_(base)
+        bold = NSFont.boldSystemFontOfSize_(base)
+        head = NSFont.boldSystemFontOfSize_(base + 4)
+        text_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(*_TEXT)
+        accent_c = NSColor.colorWithCalibratedRed_green_blue_alpha_(*_ACCENT)
+        out = NSMutableAttributedString.alloc().init()
+
+        def add(s, font, color):
+            if not s:
+                return
+            out.appendAttributedString_(
+                NSAttributedString.alloc().initWithString_attributes_(
+                    s, {NSFontAttributeName: font, NSForegroundColorAttributeName: color}))
+
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            s = line.rstrip()
+            stripped = s.lstrip()
+            if stripped.startswith("#"):
+                add(stripped.lstrip("#").strip(), head, accent_c)
+            else:
+                # normalize bullets, then split on ** for bold runs
+                s = re.sub(r"^(\s*)[-*]\s+", r"\1•  ", s)
+                for j, part in enumerate(re.split(r"\*\*", s)):
+                    part = part.replace("**", "")
+                    add(part, bold if j % 2 == 1 else body, text_c)
+            if i != len(lines) - 1:
+                add("\n", body, text_c)
+        return out
+
+    @staticmethod
+    def _plain(text: str) -> str:
+        """Markdown stripped to clean text for the clipboard."""
+        t = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+        t = re.sub(r"(?m)^\s*#{1,6}\s*", "", t)
+        return t
+
+    def show(self, text: str, title: str = "UnamOS"):
+        text = (text or "").strip()
+        sf = self._screen().frame()
+        W = int(min(760, sf.size.width * 0.62))
+        H = int(sf.size.height * 0.6)
+        x = sf.origin.x + (sf.size.width - W) / 2
+        y = sf.origin.y + (sf.size.height - H) / 2
+        if self._panel is None:
+            self._build(W, H, x, y)
+        else:
+            self._panel.setFrame_display_(NSMakeRect(x, y, W, H), True)
+            self._box.setFrame_(NSMakeRect(0, 0, W, H))
+            self._accent.setFrame_(NSMakeRect(24, H - 46, W - 90, 26))
+            self._btn.setFrame_(NSMakeRect(W - 42, H - 46, 26, 26))
+            self._scroll.setFrame_(NSMakeRect(16, 16, W - 32, H - 62))
+        self._accent.setStringValue_(f"✦  {title}")
+        # Render markdown into styled text (bold headers/names, bullets).
+        try:
+            self._tv.textStorage().setAttributedString_(self._md_attributed(text))
+        except Exception as e:
+            log.debug("markdown render failed, plain text: %s", e)
+            self._tv.setString_(text)
+        self._tv.scrollRangeToVisible_(NSMakeRange(0, 0))
+        # Clipboard gets the clean (markdown-stripped) text, paste-ready.
+        try:
+            pb = NSPasteboard.generalPasteboard()
+            pb.clearContents()
+            pb.setString_forType_(self._plain(text), NSPasteboardTypeString)
+        except Exception:
+            pass
+        self._panel.setAlphaValue_(1.0)
+        self._panel.orderFrontRegardless()
+        log.info("Reader shown (%d chars): %s", len(text), title)
+
+    def hide(self):
+        if self._panel is not None:
+            self._panel.setAlphaValue_(0.0)
+            log.info("Reader hidden.")
+
+    def is_visible(self) -> bool:
+        return self._panel is not None and self._panel.alphaValue() > 0.5
